@@ -834,9 +834,9 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
                     // layoutIfNeeded haelt das Umhängen atomar und flimmerfrei.
                     guard let self else { return }
                     UIView.performWithoutAnimation {
-                        localContainer.removeFromSuperview()
-                        chromeContentView.addSubview(localContainer)
-                        chromeContentView.layoutIfNeeded()
+                        self.localContainer.removeFromSuperview()
+                        self.chromeContentView.addSubview(self.localContainer)
+                        self.chromeContentView.layoutIfNeeded()
                     }
                 },
                 onSelfViewToTiles: { [weak self] in
@@ -844,10 +844,10 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
                     // Run 04.12.: dito ohne Animationsblock.
                     guard let self else { return }
                     UIView.performWithoutAnimation {
-                        localContainer.removeFromSuperview()
-                        tilesContentView.addSubview(localContainer)
+                        self.localContainer.removeFromSuperview()
+                        self.tilesContentView.addSubview(self.localContainer)
                         self.layoutTiles()
-                        tilesContentView.layoutIfNeeded()
+                        self.tilesContentView.layoutIfNeeded()
                     }
                 }
             )
