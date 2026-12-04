@@ -1107,17 +1107,80 @@ final class CallSession: NSObject, HpbSignalingListener {
         if pendingStatus.last != type {
             pendingStatus.append(type)
             CallDebugLog.log("CallSession", "status message queued (channel not open): \(type)")
+            // Run 04.12. (Feedback Build 202611251237): Watchdog starten -
+            // deckt auch den Re-Join-Pfad ab, in dem kein verlaessliches
+            // didOpen-Event mehr die Queue leert (Log etieaabe7c: nach
+            // "fresh call" wurden audioOn/videoOff gequeued und NIE
+            // gesendet - die anderen Teilnehmer kannten den Mute-Zustand
+            // nie).
+            startStatusFlushWatchdog()
         }
     }
 
     private var pendingStatus: [String] = []
 
+    /// Run 04.12.: Watchdog fuer die Status-Queue. Startet beim ersten
+    /// Queue-Eintrag bei geschlossenem Status-Kanal einen wiederholenden
+    /// Timer (2 s), der flushPendingStatus erneut anstoesst, sobald ein
+    /// Kanal offen ist - unabhaengig vom didOpen-Event. Stoppt, sobald
+    /// die Queue geleert ist oder der Call endet.
+    private var statusFlushWatchdog: DispatchSourceTimer?
+
+    private func startStatusFlushWatchdog() {
+        guard statusFlushWatchdog == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: Self.webRtcQueue)
+        timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            // Nur anfassen, wenn IRGENDEIN Status-Kanal offen ist; sonst
+            // bleibt die Queue liegen (weiterer Tick in 2 s).
+            guard self.statusChannels.values.contains(where: { $0.readyState == .open }) else { return }
+            self.flushPendingStatus()
+            if self.pendingStatus.isEmpty {
+                self.stopStatusFlushWatchdog()
+                CallDebugLog.log("CallSession", "status watchdog: queue flushed, watchdog stopped")
+            }
+        }
+        timer.resume()
+        statusFlushWatchdog = timer
+        CallDebugLog.log("CallSession", "status watchdog started (2s interval)")
+    }
+
+    private func stopStatusFlushWatchdog() {
+        statusFlushWatchdog?.cancel()
+        statusFlushWatchdog = nil
+    }
+
+    /// Medienart eines Status-Types ("audioOn"/"audioOff" -> audio usw.) -
+    /// Grundlage fuer das Kollabieren der Queue auf den letzten Zustand.
+    private static func statusKind(of type: String) -> String {
+        if type.hasPrefix("audio") { return "audio" }
+        if type.hasPrefix("video") { return "video" }
+        return type
+    }
+
     private func flushPendingStatus() {
         guard !pendingStatus.isEmpty else { return }
-        let queued = pendingStatus
+        // Run 04.12. (Feedback Build 202611251237): Intermediate-Zustaende
+        // NICHT nacheinander replaysen (das Replay audioOff->audioOn kam
+        // beim MCU falsch/unvollstaendig an). Nur der LETZTE Zustand je
+        // Medienart wird gesendet, audio vor video; sonstige Arten (z. B.
+        // screen) einmal mit ihrem letzten Wert dahinter.
+        var lastPerKind: [(kind: String, type: String)] = []
+        for type in pendingStatus {
+            let kind = Self.statusKind(of: type)
+            if let idx = lastPerKind.firstIndex(where: { $0.kind == kind }) {
+                lastPerKind[idx].type = type
+            } else {
+                lastPerKind.append((kind, type))
+            }
+        }
         pendingStatus.removeAll()
-        for type in queued {
-            sendStatusMessage(type)
+        func rank(_ kind: String) -> Int {
+            kind == "audio" ? 0 : (kind == "video" ? 1 : 2)
+        }
+        for entry in lastPerKind.sorted(by: { rank($0.kind) < rank($1.kind) }) {
+            sendStatusMessage(entry.type)
         }
     }
 
@@ -1152,6 +1215,8 @@ final class CallSession: NSObject, HpbSignalingListener {
         Task { @MainActor in SouveraRingbackPlayer.shared.stop() }
         frameStatsTask?.cancel()
         frameStatsTask = nil
+        // Run 04.12.: Call-Ende beendet auch den Status-Queue-Watchdog.
+        stopStatusFlushWatchdog()
         callbacks?.onEnded()
         LinkVoIPManager.shared.callSessionDidEnd(self)
     }
@@ -1256,6 +1321,11 @@ extension CallSession: RTCDataChannelDelegate {
         CallDebugLog.log("CallSession", "status channel state \(dataChannel.label): \(dataChannel.readyState.rawValue)")
         if dataChannel.readyState == .open {
             sendInitialStatus()
+            // Run 04.12.: Kanal-Open leert auch die Status-Queue (auf den
+            // letzten Zustand je Medienart kollabiert) - nach Socket-
+            // Failure/Re-Join bekommen die anderen Teilnehmer den
+            // aktuellen Mute-Zustand sonst nie.
+            flushPendingStatus()
         }
     }
 
