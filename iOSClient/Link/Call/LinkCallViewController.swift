@@ -456,6 +456,24 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             await MainActor.run {
                 if participants != callParticipants {
                     callParticipants = participants
+                    // Run 04.12. (Feedback Build 202612041237): Mic-Mute-
+                    // Indikator je Kachel aus den inCall-Bitflags der OCS-
+                    // Antwort (Polling alle 10 s). Talk-Flags: Bit 1 = Audio
+                    // verfuegbar - fehlt das Bit, ist das Mikrofon gemutet.
+                    // Die Signaling mute/unmute-Paare tragen den Zustand
+                    // sichtbar nicht (periodische Backend-Replays), deshalb
+                    // war die Anzeige bisher nie zu sehen. Mapping wie bei
+                    // den Kachel-Namen: OCS-SessionId == Signaling-SessionId
+                    // (Präfix), Kachel-Key = sessionId|video.
+                    for participant in participants {
+                        let key = Self.key(session: participant.sessionId, roomType: "video")
+                        guard let tile = tiles[key] else { continue }
+                        let muted = (participant.inCall & 2) == 0
+                        if tile.isAudioMuted != muted {
+                            CallDebugLog.log("CallVC", "mic muted session=\(participant.sessionId.prefix(10)) -> \(muted)")
+                            tile.isAudioMuted = muted
+                        }
+                    }
                     updateTileNameLabels()
                     layoutTiles()
                     // Run 25.09.: Server-Avatare nachziehen (Kacheln + Platzhalter).

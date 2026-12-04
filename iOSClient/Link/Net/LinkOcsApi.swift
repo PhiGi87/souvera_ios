@@ -739,10 +739,15 @@ actor LinkOcsApi {
     /// Teilnehmer im Call mit Session-Bezug (Run 11.09.): sessionId fuer
     /// die Zuordnung zu Video-/Platzhalter-Kacheln, actorId zum
     /// Herausfiltern der eigenen Person.
+    /// Run 04.12.: `inCall` wird nicht mehr verworfen - die Talk-Bitflags
+    /// (Bit 0 = im Call, Bit 1 = Audio verfuegbar/NICHT gemutet, Bit 2 =
+    /// Video, Bit 3 = Screen) treiben den Mic-Mute-Indikator der Kacheln
+    /// (Feedback Build 202612041237: "Ich sehe nichts davon umgesetzt").
     struct LinkCallParticipant: Equatable {
         let sessionId: String
         let userId: String
         let displayName: String
+        let inCall: Int
     }
 
     /// Display names of the room participants currently in a call.
@@ -766,7 +771,8 @@ actor LinkOcsApi {
                       let sessionId = participant.sessionId, !sessionId.isEmpty else { return nil }
                 return LinkCallParticipant(sessionId: sessionId,
                                            userId: participant.actorId ?? "",
-                                           displayName: name)
+                                           displayName: name,
+                                           inCall: participant.inCall ?? 0)
             }
     }
 

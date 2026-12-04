@@ -407,7 +407,13 @@ final class HpbSignalingClient: NSObject, URLSessionWebSocketDelegate {
                 CallDebugLog.log("HpbSignaling", "recv candidate #\(recvCandidateCount) from=\(from.prefix(8))")
             }
         } else {
-            CallDebugLog.log("HpbSignaling", "recv msg from=\(from.prefix(8)) type=\(recvType) roomType=\(roomType)")
+            // Run 04.12.: Bei mute/unmute den payload-name mitloggen
+            // (name=audio|video) - die Flag-Analyse der Logs kann damit
+            // den Medienkanal jeder Meldung direkt zuordnen.
+            let msgName = (recvType == "mute" || recvType == "unmute")
+                ? (payload?["name"] as? String ?? "-") : nil
+            CallDebugLog.log("HpbSignaling", "recv msg from=\(from.prefix(8)) type=\(recvType) roomType=\(roomType)" +
+                             (msgName.map { " name=\($0)" } ?? ""))
         }
         switch data["type"] as? String {
         case "offer": if let sdp = payload?["sdp"] as? String { listener?.onOffer(fromSession: from, sid: sid, roomType: roomType, sdp: sdp) }
