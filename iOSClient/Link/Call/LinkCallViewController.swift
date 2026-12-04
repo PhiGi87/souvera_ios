@@ -744,6 +744,11 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         super.viewDidLayoutSubviews()
         applyFoldedStateIfNeeded()
         if !isFoldedLayoutActive {
+            // Run 04.12. (Log etjqaabe7n): Flat-Modus - Rotation im flachen
+            // Call. Die Constraint-Pins aus pinFlatCallContainers() sind
+            // die verbindliche Verankerung; der manuelle Frame-Sync dient
+            // als Sicherheitsnetz fuer den Zustand VOR dem ersten Teardown
+            // (translatesAutoresizingMaskIntoConstraints = true).
             tilesContentView.frame = view.bounds
             chromeContentView.frame = view.bounds
         }
@@ -852,6 +857,12 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
                 }
             )
             foldedArrangement = arrangement
+            // Run 04.12.: Beim (Re-)Aufbau des Arrangements die Flat-Pins
+            // deaktivieren - der Pose-Layout-Code des Controllers setzt
+            // Frames; aktive Kanten-Constraints wuerden dazwischenfunken
+            // (schneller Wechsel flat->folded->flat bliebe sonst ohne
+            // konsistenten Zustand).
+            NSLayoutConstraint.deactivate(flatContainerPins)
             // Run 27.10.: Nach jedem Posen-Layout mit ENDGUELTIGEN Bounds
             // nachziehen (Eigenansicht + Kacheln).
             arrangement.onPoseLayout = { [weak self] in
@@ -885,20 +896,63 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             arrangement.removeFromParent()
             foldedArrangement = nil
             isFoldedLayoutActive = false
-            tilesContentView.translatesAutoresizingMaskIntoConstraints = true
-            chromeContentView.translatesAutoresizingMaskIntoConstraints = true
-            // Run 26.10.: Container zurueck in die eigene View - sie lagen
-            // zuletzt im Arrangement, dessen Host-VCs beim Abbau wegfallen
-            // (ohne Re-Add bliebe der Call schwarz).
-            view.addSubview(tilesContentView)
-            view.addSubview(chromeContentView)
+            // Run 04.12. (Feedback Build 202612041237, Log etjqaabe7n):
+            // "Beim Drehen hoch/quer ist das Display schwarz" - im Flat-Fall
+            // wurden die Container nur wieder ADDIERT, aber nicht mehr
+            // VERBINDLICH an die View gepinnt: sie hingen mit dem alten
+            // (Halb-Arrangement-)Frame bzw. .zero weiter und der gesamte
+            // Kachelbereich (inkl. Eigenansicht) blieb schwarz. Fix: beide
+            // Container per NSLayoutConstraint auf ALLE Kanten der view
+            // pinnen - Constraints ueberleben jede weitere Rotation, ohne
+            // dass ein Frame-Code nachziehen muss.
+            pinFlatCallContainers()
             // Self-View zurueck in die Video-Seite.
             if localContainer.superview !== tilesContentView {
                 localContainer.removeFromSuperview()
                 tilesContentView.addSubview(localContainer)
             }
             layoutTiles()
+            // Run 04.12.: Nach dem Teardown die Avatar-Overlays der Kacheln
+            // ohne laufendes Video erneut zeigen (gleiche Bug-Klasse wie
+            // viewDidAppear - sonst bleibt die Eigenansicht-/Remote-Kachel
+            // auch nach der Frame-Reparatur schwarz).
+            for (_, tile) in tiles where tile.isVideoMuted {
+                tile.showOverlay()
+            }
         }
+    }
+
+    /// Aktive Kanten-Pins der Container im Flat-Modus (Commit 04.12.).
+    /// Wird beim erneuten Aufbau des Arrangements deaktiviert, damit die
+    /// Pose-Frames des Controllers nicht mit den Constraints kaempfen.
+    private var flatContainerPins: [NSLayoutConstraint] = []
+
+    /// Run 04.12. (Log etjqaabe7n): Pinned beide Container nach dem Flat-
+    /// Teardown mit NSLayoutConstraint-Pins auf alle vier Kanten der
+    /// Call-View. Apple-Referenz: NSLayoutConstraint / "Auto Layout Guide"
+    /// - Constraints an die Superview sind das System-API, um Ansichten
+    /// rotationsfest an den Rand zu heften (Autoresizing allein haette
+    /// hier den stale Frame aus der Falz-Haelfte als Basis genutzt).
+    private func pinFlatCallContainers() {
+        if tilesContentView.superview !== view { view.addSubview(tilesContentView) }
+        if chromeContentView.superview !== view { view.addSubview(chromeContentView) }
+        tilesContentView.translatesAutoresizingMaskIntoConstraints = false
+        chromeContentView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.deactivate(flatContainerPins)
+        flatContainerPins = [
+            tilesContentView.topAnchor.constraint(equalTo: view.topAnchor),
+            tilesContentView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            tilesContentView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tilesContentView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            chromeContentView.topAnchor.constraint(equalTo: view.topAnchor),
+            chromeContentView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            chromeContentView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            chromeContentView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ]
+        NSLayoutConstraint.activate(flatContainerPins)
+        view.layoutIfNeeded()
+        CallDebugLog.log("Fold", "teardown containers frame=tiles:\(tilesContentView.frame) "
+                               + "chrome:\(chromeContentView.frame) view=\(view.bounds)")
     }
 
     /// Fullscreen-Call rotiert mit der Display-Orientierung (Hochkant/
