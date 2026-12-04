@@ -792,16 +792,28 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
                 chatContentView: chatHost.view,
                 onSelfViewToChrome: { [weak self] in
                     // Self-View-Kachel in die Control-Haelfte (Nutzer-Entscheidung).
+                    // Run 04.12. (Feedback Build 202611251237): Reparenting
+                    // OHNE Animationsblock - removeFromSuperview/addSubview
+                    // innerhalb der Rotationsanimation liess die Kachel
+                    // "wegklappen". performWithoutAnimation + sofortiges
+                    // layoutIfNeeded haelt das Umhängen atomar und flimmerfrei.
                     guard let self else { return }
-                    localContainer.removeFromSuperview()
-                    chromeContentView.addSubview(localContainer)
+                    UIView.performWithoutAnimation {
+                        localContainer.removeFromSuperview()
+                        chromeContentView.addSubview(localContainer)
+                        chromeContentView.layoutIfNeeded()
+                    }
                 },
                 onSelfViewToTiles: { [weak self] in
                     // Rueckweg (Buch-Modus): Eigenansicht zurueck zur Video-Seite.
+                    // Run 04.12.: dito ohne Animationsblock.
                     guard let self else { return }
-                    localContainer.removeFromSuperview()
-                    tilesContentView.addSubview(localContainer)
-                    layoutTiles()
+                    UIView.performWithoutAnimation {
+                        localContainer.removeFromSuperview()
+                        tilesContentView.addSubview(localContainer)
+                        self.layoutTiles()
+                        tilesContentView.layoutIfNeeded()
+                    }
                 }
             )
             foldedArrangement = arrangement
@@ -905,11 +917,38 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             localContainer.frame = CGRect(x: 0, y: 0, width: tileWidth, height: tileHeight)
             localContainer.center = CGPoint(x: bounds.midX,
                                             y: max(0, (bounds.height - controlsReserve) / 2))
+        } else {
+            // Run 04.12. (Feedback Build 202611251237): LANDSCAPE-Pose -
+            // die Eigenansicht lebt hier in tilesContentView; layoutTiles()
+            // platziert sie (Raster: place(localContainer), Fokus:
+            // layoutLocalFloating). Sicherheitsnetz fuer den Fall, dass ein
+            // frisch umgehängter Container noch nie einen Frame bekam
+            // (stale .zero nach der Rotation): kompakte 180x135-Kachel
+            // unten rechts statt unsichtbarer Null-Frame.
+            if localContainer.superview === tilesContentView,
+               localContainer.frame.size == .zero {
+                localContainer.frame = cornerFrame(
+                    corner: localCorner,
+                    size: CGSize(width: 180, height: 135),
+                    bounds: tilesContentView.bounds,
+                    safeTop: tilesContentView.safeAreaInsets.top,
+                    safeBottom: tilesContentView.safeAreaInsets.bottom,
+                    bottomReserve: 120
+                )
+            }
         }
         CallDebugLog.log("Fold", "PoseLayout selfView frame=\(localContainer.frame) "
                                + "inChrome=\(localContainer.superview === chromeContentView) "
                                + "tiles=\(tilesContentView.bounds)")
         layoutTiles()
+        // Run 04.12.: Rotation verliert die Avatar-Overlays der Kacheln
+        // ohne laufendes Video (gleiche Bug-Klasse wie "schwarzer Screen
+        // statt Avatar" nach App-Wechsel, viewDidAppear) - nach JEDEM
+        // Posen-Layout die Overlays erneut zeigen, sonst bleibt der
+        // Tiles-Bereich schwarz, auch zurueck im Portrait.
+        for (_, tile) in tiles where tile.isVideoMuted {
+            tile.showOverlay()
+        }
     }
 
     private func layoutTiles() {
