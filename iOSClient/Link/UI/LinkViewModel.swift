@@ -1500,33 +1500,67 @@ final class LinkViewModel: ObservableObject {
                                                    message: pending.text,
                                                    replyTo: pending.replyTo)
                 if result.httpCode == 400 {
-                    // LIVE-Befund (15.09.): der Server erstellt die Nachricht
-                    // TROTZ 400 (error="message") - KEIN Retry (wrde ein
-                    // Duplikat erzeugen). Zustand .sent (2 Haken); der Poll-
-                    // Echo liefert die echte Nachricht und der inline Match
-                    // raeumt die .sent-Zeile ab.
-                    CallDebugLog.log("LinkVM", "flush 400 (server likely created) - marking sent, echo will deliver")
-                    await MainActor.run {
-                        if let idx = self.pendingMessages.firstIndex(where: { $0.id == pending.id }) {
-                            self.pendingMessages[idx].state = .sent
+                    // Run 04.12. (Feedback Build 202611251237): ein 400
+                    // kann ZWEI Ursachen haben - Talk meldet nach
+                    // erfolgreicher Erstellung einen 400 (error="message"),
+                    // ODER der Server hat die Nachricht WIRKLICH abgelehnt.
+                    // Die blinde .sent-Markierung ergab im zweiten Fall 2
+                    // Haken ohne serverseitige Nachricht (WebUI leer).
+                    // Deshalb: Verifikation ueber die letzten ~50
+                    // Raumnachrichten - nur bei bestätigtem Echo den
+                    // .sent-Pfad (mit Echo-Insert), sonst Retry-Leiter
+                    // bzw. nach 3 Versuchen der sichtbare .failed-State.
+                    let recent = await api.getMessages(token: pending.token,
+                                                       lastKnownId: 0,
+                                                       future: false,
+                                                       timeoutSeconds: 10,
+                                                       saveCache: false) ?? []
+                    // Eigenes Echo: gleicher Actor, identischer Text
+                    // (getrimmt) und nicht VOR dem Parken erstellt. Die
+                    // 5s-Toleranz fängt kleine Client/Server-Uhrdifferenzen
+                    // ab (kein Falsch-Match mit einer aelteren Nachricht).
+                    let trimmedPending = pending.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let echo = recent.reversed().first { msg in
+                        msg.actorType == "users"
+                            && msg.actorId == currentUserId
+                            && msg.message.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedPending
+                            && msg.timestamp >= pending.createdAt - 5
+                    }
+                    if let echo {
+                        // Server hat die Nachricht trotz 400 erstellt:
+                        // Echo einfuegen (wie im 201-Pfad) und Pending
+                        // entfernen - 2 Haken sind berechtigt.
+                        CallDebugLog.log("LinkVM", "flush 400 verified - own echo id=\(echo.id) exists, message delivered")
+                        await MainActor.run { [weak self] in
+                            guard let self else { return }
+                            self.insertOwnEcho(echo)
+                            self.pendingMessages.removeAll { $0.id == pending.id }
                             self.persistPendingMessages()
                         }
+                        continue
+                    }
+                    // Echte Ablehnung: NICHT als .sent markieren - attempts
+                    // hochzaehlen (Retry-Leiter laeuft weiter, Run 04.12.)
+                    // und nach 3 Versuchen den sichtbaren .failed-State
+                    // setzen statt die Zeile ewig mit 2 falschen Haken
+                    // haengen zu lassen.
+                    CallDebugLog.log("LinkVM", "flush 400 verified - NO own echo, treating as rejection (attempt \(pending.attempts + 1))")
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.markPendingFailedOrRequeue(id: pending.id, text: pending.text)
                     }
                     continue
                 }
                 guard result.ok else {
                     CallDebugLog.log("LinkVM", "flush failed - stopping (still offline?)")
-                    await MainActor.run {
+                    await MainActor.run { [weak self] in
                         // Transportfehler (offline): Versuch zaehlen; nach
-                        // 3 Versuchen NICHT zustellbare Nachricht entfernen.
-                        guard let idx = self.pendingMessages.firstIndex(where: { $0.id == pending.id }) else { return }
-                        self.pendingMessages[idx].attempts += 1
-                        if self.pendingMessages[idx].attempts >= 3 {
-                            CallDebugLog.log("LinkVM", "dropping undeliverable pending message after 3 attempts: \(pending.text.prefix(40))")
-                            LinkCache.removePendingAttachment(id: pending.id, account: self.cacheAccountKey)
-                            self.pendingMessages.remove(at: idx)
-                        }
-                        self.persistPendingMessages()
+                        // 3 Versuchen NICHT mehr still entfernen, sondern
+                        // den sichtbaren .failed-State setzen (Run 04.12.,
+                        // Feedback Build 202611251237) - der Nutzer soll
+                        // entscheiden: retry oder loeschen.
+                        guard let self else { return }
+                        self.markPendingFailedOrRequeue(id: pending.id, text: pending.text)
                     }
                     return
                 }
@@ -1552,6 +1586,44 @@ final class LinkViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Run 04.12. (Feedback Build 202611251237): gemeinsame Versuch-Behandlung
+    /// fuer Textnachrichten, die der Server abgelehnt hat (400 ohne Echo)
+    /// oder deren Transport dreimal fehlschlug. Unter 3 Versuchen bleibt
+    /// der Eintrag .queued (Retry-Leiter laeuft weiter), ab 3 Versuchen
+    /// wird der SICHTBARE .failed-State gesetzt statt die Zeile still zu
+    /// entfernen - der Nutzer entscheidet via Bubble-Menue ueber Retry
+    /// oder Loeschen (LinkView, ConfirmationDialog).
+    @MainActor
+    private func markPendingFailedOrRequeue(id: Int64, text: String) {
+        guard let idx = pendingMessages.firstIndex(where: { $0.id == id }) else { return }
+        pendingMessages[idx].attempts += 1
+        if pendingMessages[idx].attempts >= 3 {
+            pendingMessages[idx].state = .failed
+            CallDebugLog.log("LinkVM", "pending message FAILED after 3 attempts: \(text.prefix(40)) - shown to user for retry/delete")
+        }
+        persistPendingMessages()
+    }
+
+    /// Bubble-Tap auf einer .failed-Nachricht: erneut versuchen (Run 04.12.).
+    /// Zustand zurueck auf .queued; der naechste Flush (Raumeintritt,
+    /// ONLINE-Wechsel oder explizit hier) verschickt sie wieder.
+    @MainActor
+    func retryFailedMessage(id: Int64) {
+        guard let idx = pendingMessages.firstIndex(where: { $0.id == id }) else { return }
+        pendingMessages[idx].attempts = 0
+        pendingMessages[idx].state = .queued
+        persistPendingMessages()
+        flushPendingMessages(token: pendingMessages[idx].token)
+    }
+
+    /// Bubble-Tap auf einer .failed-Nachricht: endgueltig loeschen
+    /// (Run 04.12.) - aus der Queue und damit auch aus der UI.
+    @MainActor
+    func deleteFailedMessage(id: Int64) {
+        pendingMessages.removeAll { $0.id == id }
+        persistPendingMessages()
     }
 
     /// Eigene Nachricht aus der SendMessage-Response in die Liste mergen

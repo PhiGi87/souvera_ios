@@ -2108,6 +2108,8 @@ private struct LinkMessageRow: View {
     let onStartReply: () -> Void
     let onStartForward: () -> Void
     var onLongPress: (LinkChatMessage) -> Void = { _ in }
+    /// Run 04.12.: Dialog fuer fehlgeschlagene (.failed) Nachrichten.
+    @State private var showFailedDialog = false
 
     /// Nachricht bearbeitet? Serverbasiert (lastEditTimestamp aus der
     /// Poll-Antwort) oder lokaler Fallback (eigene Edits, Run 15.09.).
@@ -2264,6 +2266,27 @@ private struct LinkMessageRow: View {
                         onPdfTap: { onPdfTap(message) },
                         onPdfRetry: { viewModel.retryChatPdf(for: message) }
                     )
+                    // Run 04.12. (Feedback Build 202611251237): Tap auf eine
+                    // fehlgeschlagene (.failed) Nachricht öffnet den
+                    // Wiederholen/Loeschen-Dialog. Nur bei .failed - die
+                    // Bubbles von zugestellten Bildern/PDFs behalten ihre
+                    // eigenen Tap-Actions.
+                    .onTapGesture {
+                        if pendingState == .failed { showFailedDialog = true }
+                    }
+                    .confirmationDialog(
+                        NSLocalizedString("_chat_failed_confirm_", value: "Message could not be sent.", comment: ""),
+                        isPresented: $showFailedDialog,
+                        titleVisibility: .visible
+                    ) {
+                        Button(NSLocalizedString("_chat_failed_retry_", value: "Resend", comment: "")) {
+                            viewModel.retryFailedMessage(id: message.id)
+                        }
+                        Button(NSLocalizedString("_chat_failed_delete_", value: "Delete message", comment: ""), role: .destructive) {
+                            viewModel.deleteFailedMessage(id: message.id)
+                        }
+                        Button(NSLocalizedString("_cancel_", value: "Cancel", comment: ""), role: .cancel) {}
+                    }
                     .task {
                         if viewModel.isImageMessage(message) {
                             await viewModel.loadChatImage(for: message)
@@ -2473,17 +2496,28 @@ private struct LinkMessageBubble: View {
     /// 2 Haken = vom Server angenommen.
     @ViewBuilder
     private func deliveryCheckmarks(_ state: LinkPendingMessage.PendingState) -> some View {
+        // Run 04.12.: fehlgeschlagene Nachricht (3 Versuche, Server hat
+        // sie nicht) - rotes Ausrufezeichen statt Haken, wie iMessage.
+        if state == .failed {
+            return AnyView(
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(Color.red)
+            )
+        }
         // Doppelhaken UEBERLAPPEND (WhatsApp/Talk-Optik, Run-Feedback 12.09.).
-        HStack(spacing: -3) {
-            if state == .sent {
+        return AnyView(
+            HStack(spacing: -3) {
+                if state == .sent {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .opacity(state == .sent ? 1 : 0)
+                }
                 Image(systemName: "checkmark")
                     .font(.system(size: 8, weight: .bold))
-                    .opacity(state == .sent ? 1 : 0)
             }
-            Image(systemName: "checkmark")
-                .font(.system(size: 8, weight: .bold))
-        }
-        .foregroundStyle(isOwn ? .white.opacity(0.85) : .secondary)
+            .foregroundStyle(isOwn ? .white.opacity(0.85) : .secondary)
+        )
     }
 
     /// PDF-Thumbnail (1. Seite) im Bubble (Tap -> QuickLook), mit

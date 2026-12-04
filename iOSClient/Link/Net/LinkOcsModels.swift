@@ -555,6 +555,14 @@ struct LinkPendingMessage: Codable, Equatable {
     enum PendingState: String, Codable {
         case queued
         case sent
+        /// Endgültig vom Server abgelehnt (Run 04.12.): der Verifikations-
+        /// Lauf nach einem 400 hat bestätigt, dass die Nachricht
+        /// serverseitig NICHT existiert. Sichtbarer Fail-State (rotes
+        /// Ausrufezeichen) statt stiller Drop / ewiger 2 Haken. Die
+        /// Persistenz ist reines Codable-JSON: der neue Case wird normal
+        /// encodiert; beim Dekodieren alter Bestände greift der
+        /// `?? .queued`-Fallback im Custom-Init weiter.
+        case failed
     }
 
     /// Art des geparkten Elements (Run 12.09.): Text oder lokaler Anhang

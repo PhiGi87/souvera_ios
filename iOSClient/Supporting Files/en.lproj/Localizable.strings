@@ -1413,3 +1413,8 @@ _mail_sort_flagged_ = "Flagged first";
 "_tasks_lists_all_" = "All lists";
 /* Run 25.11. (Duo-Fix): Refresh-Eintrag im Aufgaben-Listen-Menu */
 "_tasks_refresh_" = "Aktualisieren";
+/* Run 04.12. (Feedback Build 202611251237): Fail-State fuer nicht
+   zustellbare Chat-Nachrichten (400-Verifikation). */
+"_chat_failed_retry_" = "Resend";
+"_chat_failed_delete_" = "Delete message";
+"_chat_failed_confirm_" = "Message could not be sent.";
