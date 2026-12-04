@@ -38,6 +38,11 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         /// blendete sonst das Overlay aus (hasRenderedFrame bleibt bei
         /// audio-only Gegnern leer) und hinterliess Schwarz.
         var isVideoMuted = true
+        /// Run 04.12. (Feedback Build 202611251237): Mikrofon-Zustand der
+        /// Remote-Session - steuert den Mic-Slash-Indikator unten rechts
+        /// auf der Kachel (gleiche Optik-Familie wie das Avatar-Overlay).
+        var isAudioMuted = false { didSet { updateMicIndicator() } }
+        private let micIndicator = UIImageView()
         private let overlay = UIView()
         private let overlayAvatar = UILabel()
         private let overlayAvatarImage = UIImageView()
@@ -91,6 +96,24 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             overlay.addSubview(overlayAvatar)
             overlay.addSubview(overlayAvatarImage)
             container.addSubview(overlay)
+            // Run 04.12.: Mic-Slash-Indikator (dezent unten rechts) - setzt
+            // sich vom Video-Mute-Avatar ab, ist aber im selben Stil
+            // (kleines, halbtransparentes Icon auf dunklem Grund).
+            micIndicator.image = UIImage(systemName: "mic.slash")
+            micIndicator.tintColor = UIColor(white: 1.0, alpha: 0.85)
+            micIndicator.contentMode = .center
+            micIndicator.backgroundColor = UIColor(white: 0.0, alpha: 0.45)
+            micIndicator.layer.cornerRadius = 10
+            micIndicator.isHidden = true
+            micIndicator.isUserInteractionEnabled = false
+            micIndicator.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(micIndicator)
+            NSLayoutConstraint.activate([
+                micIndicator.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -6),
+                micIndicator.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
+                micIndicator.widthAnchor.constraint(equalToConstant: 22),
+                micIndicator.heightAnchor.constraint(equalToConstant: 22)
+            ])
             NSLayoutConstraint.activate([
                 overlayAvatar.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
                 overlayAvatar.centerYAnchor.constraint(equalTo: overlay.centerYAnchor),
@@ -126,6 +149,18 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             overlayAvatarImage.image = image
             overlayAvatarImage.isHidden = (image == nil)
             overlayAvatar.isHidden = (image != nil)
+        }
+
+        /// Run 04.12.: Mic-Indikator gemäß isAudioMuted zeigen/verstecken.
+        /// Aufruf erfolgt auf dem Main-Thread (Callbacks des VCs) und über
+        /// den didSet-Observer. bringSubviewToFront haelt das Icon auch
+        /// ueber dem Avatar-Overlay sichtbar (Rotation haengt das Overlay
+        /// sonst nach vorn).
+        private func updateMicIndicator() {
+            micIndicator.isHidden = !isAudioMuted
+            if isAudioMuted {
+                container.bringSubviewToFront(micIndicator)
+            }
         }
 
         private var overlayFallbackTask: Task<Void, Never>?
@@ -1671,6 +1706,17 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             } else {
                 tile.hideOverlayIfRendering()
             }
+        }
+    }
+
+    /// Run 04.12.: Mikrofon-Zustand einer Remote-Session auf die Kachel
+    /// durchreichen - Mic-Slash unten rechts. Bei Entfernen der Kachel
+    /// (onRemoteVideoRemoved/onScreenShareEnded) faellt der Indikator mit
+    /// dem Container weg - kein Ghost-Icon.
+    func onRemoteAudioMuted(session: String, roomType: String, muted: Bool) {
+        DispatchQueue.main.async {
+            let key = Self.key(session: session, roomType: roomType)
+            self.tiles[key]?.isAudioMuted = muted
         }
     }
 

@@ -22,6 +22,9 @@ protocol CallSessionCallbacks: AnyObject {
     /// Remote-Stream wurde entfernt (z. B. Bildschirmfreigabe beendet).
     func onRemoteVideoRemoved(session: String, roomType: String)
     func onRemoteVideoMuted(session: String, roomType: String, muted: Bool)
+    /// Mikrofon-Zustand einer Remote-Session (Run 04.12.) - Mic-Icon auf
+    /// der Kachel.
+    func onRemoteAudioMuted(session: String, roomType: String, muted: Bool)
     /// Bildschirmfreigabe beendet: Screen-Peer/Stream/Kachel aufraeumen.
     func onScreenShareEnded(session: String, roomType: String)
     /// Anzeigename einer Session (nickChanged-Signaling).
@@ -758,6 +761,14 @@ final class CallSession: NSObject, HpbSignalingListener {
     func onRemoteVideoMuted(session: String, roomType: String, muted: Bool) {
         DispatchQueue.main.async { [weak self] in
             self?.callbacks?.onRemoteVideoMuted(session: session, roomType: roomType, muted: muted)
+        }
+    }
+
+    /// Run 04.12.: Mikrofon-Zustand der Remote-Session durchreichen -
+    /// Grundlage fuer den Mic-Indikator auf der Teilnehmer-Kachel.
+    func onRemoteAudioMuted(session: String, roomType: String, muted: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            self?.callbacks?.onRemoteAudioMuted(session: session, roomType: roomType, muted: muted)
         }
     }
 

@@ -40,8 +40,16 @@ protocol HpbSignalingListener: AnyObject {
     /// Video an/aus der Remote-Session (mute/unmute name=video) - steuert
     /// das Avatar-Overlay der Kachel (talk-web: Avatar statt schwarz).
     func onRemoteVideoMuted(session: String, roomType: String, muted: Bool)
+    /// Mikrofon an/aus der Remote-Session (mute/unmute name=audio bzw.
+    /// ohne video-name, Run 04.12.) - Mikrofon-Indikator auf der Kachel.
+    func onRemoteAudioMuted(session: String, roomType: String, muted: Bool)
     func onClosed()
 }
+
+/// Run 04.12.: Default-Implementierung (No-op), damit bestehende Listener
+/// den neuen Audio-Mute-Callback optional nutzen koennen.
+extension HpbSignalingListener {
+    func onRemoteAudioMuted(session: String, roomType: String, muted: Bool) {}
 
 final class HpbSignalingClient: NSObject, URLSessionWebSocketDelegate {
     private let settings: SignalingSettings
@@ -405,13 +413,26 @@ final class HpbSignalingClient: NSObject, URLSessionWebSocketDelegate {
         case "answer": if let sdp = payload?["sdp"] as? String { listener?.onAnswer(fromSession: from, sid: sid, roomType: roomType, sdp: sdp) }
         case "candidate": if let cand = payload?["candidate"] as? [String: Any] { listener?.onCandidate(fromSession: from, sid: sid, roomType: roomType, candidate: cand) }
         case "unmute", "mute":
+            // "last wins" (Run 04.12.): das Backend replays den
+            // Medienzustand periodisch (~10 s, Log etieaabe7c) - jede
+            // Meldung geht direkt an die Kachel und ueberschreibt den
+            // vorherigen Wert korrekt.
             let muted = (data["type"] as? String) == "mute"
             if roomType == "screen" {
                 listener?.onScreenShareActivity(fromSession: from,
                                                 active: !muted)
-            } else if roomType == "video",
-                      (payload?["name"] as? String) == "video" {
-                listener?.onRemoteVideoMuted(session: from, roomType: roomType, muted: muted)
+            } else if roomType == "video" {
+                let name = payload?["name"] as? String
+                if name == "video" {
+                    // Kamera-Zustand (bisheriger Pfad).
+                    listener?.onRemoteVideoMuted(session: from, roomType: roomType, muted: muted)
+                } else {
+                    // Run 04.12. (Feedback Build 202611251237): Mikrofon-
+                    // Zustand (name == "audio" bzw. ohne name) - fiel
+                    // bisher auf den Boden, deshalb fehlte die Mic-Anzeige
+                    // komplett.
+                    listener?.onRemoteAudioMuted(session: from, roomType: roomType, muted: muted)
+                }
             }
         case "unshareScreen":
             // Freigabe beendet (Run-Feedback 12.09.: Screen-Kachel fror ein
