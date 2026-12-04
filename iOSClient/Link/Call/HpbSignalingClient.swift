@@ -50,6 +50,7 @@ protocol HpbSignalingListener: AnyObject {
 /// den neuen Audio-Mute-Callback optional nutzen koennen.
 extension HpbSignalingListener {
     func onRemoteAudioMuted(session: String, roomType: String, muted: Bool) {}
+}
 
 final class HpbSignalingClient: NSObject, URLSessionWebSocketDelegate {
     private let settings: SignalingSettings
