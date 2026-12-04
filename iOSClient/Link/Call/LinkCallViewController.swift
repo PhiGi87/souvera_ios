@@ -262,11 +262,23 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     private var sharerMiniCorner: TileCorner = .bottomLeft
     /// Ecke der schwebenden Eigenansicht (Screenshare + Fokus).
     private var localCorner: TileCorner = .bottomLeft
-    // Run 21.11.: miniPanKeys-Set entfernt - attachMiniPan ist jetzt
+    // Run 21.11.: miniPanKeys-Set entfernt - attachMiniGestures ist jetzt
     // idempotent (bestehenden Pan entfernen, neu anhaengen), damit ein
     // ersetzter/neuer Container den Drag nicht verliert.
     /// Gemerkter Frame-Origin pro Pan-Gesture (Key = Kachel-Key).
     private var miniPanOrigins: [String: CGPoint] = [:]
+    /// Run 04.12. (Feedback Build 202612041237): Persistierte Ruheposition
+    /// pro Mini-Kachel (Key = Kachel-Key). layoutScreenShareMinis läuft in
+    /// JEDEM Layout-Durchlauf und hat den Frame früher aus
+    /// `sharerMiniCorner` neu abgeleitet - ein vor dem Snap abgebrochener
+    /// bzw. vom Layout-Pass überlaufener Drag wurde damit auf die Default-
+    /// Ecke zurückgeworfen ("kann nicht verschieben"). Nun wendet das
+    /// Layout die zuletzt gesetzte Position (geclampt) an.
+    private var miniTileRestOrigins: [String: CGPoint] = [:]
+    /// Run 04.12.: Persistierter Pinch-Scale pro Mini-Kachel
+    /// (0.5 ... 1.25 des Default-Maßes aus miniTileSize).
+    private var miniTileScales: [String: CGFloat] = [:]
+    private static let miniTileScaleRange: ClosedRange<CGFloat> = 0.5...1.25
     /// Run 21.11. (Diagnose): Dedupe-Signatur des letzten Mini-Layout-
     /// Logs - layoutScreenShareMinis laeuft pro Layout-Durchlauf, ohne
     /// Dedupe wuerde jede identische Ausgabe das Log fluten.
@@ -1141,16 +1153,33 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             // Pass den Frame aus der gemerkten Ecke überschreiben (das
             // brach früher mitten im Ziehen die Position).
             if miniPanOrigins[sharerKey] == nil {
-                sharerTile.container.frame = cornerFrame(
-                    corner: sharerMiniCorner,
-                    size: miniSize,
-                    bounds: view.bounds,
-                    safeTop: view.safeAreaInsets.top,
-                    safeBottom: view.safeAreaInsets.bottom,
-                    bottomReserve: 120
-                )
+                // Run 04.12.: Persistierte Drag-Position UND Pinch-Scale
+                // anwenden statt zur Default-Ecke zurückzuwerfen (ursache
+                // des "kann nicht verschieben"-Feedbacks: jeder Layout-
+                // Pass setzte den Frame neu aus sharerMiniCorner). Der
+                // gemerkte Origin wird an die aktuellen Bounds geclampt,
+                // damit eine Rotation die Kachel nicht aus dem Screen
+                // schiebt.
+                let scale = (miniTileScales[sharerKey] ?? 1).clamped(to: Self.miniTileScaleRange)
+                let size = CGSize(width: miniSize.width * scale,
+                                  height: miniSize.height * scale)
+                let origin: CGPoint
+                if let rest = miniTileRestOrigins[sharerKey] {
+                    origin = clampedMiniOrigin(rest, size: size,
+                                               bounds: view.bounds,
+                                               safeTop: view.safeAreaInsets.top,
+                                               safeBottom: view.safeAreaInsets.bottom)
+                } else {
+                    origin = cornerFrame(corner: sharerMiniCorner,
+                                         size: size,
+                                         bounds: view.bounds,
+                                         safeTop: view.safeAreaInsets.top,
+                                         safeBottom: view.safeAreaInsets.bottom,
+                                         bottomReserve: 120).origin
+                }
+                sharerTile.container.frame = CGRect(origin: origin, size: size)
             }
-            attachMiniPan(to: sharerTile.container, key: sharerKey)
+            attachMiniGestures(to: sharerTile.container, key: sharerKey)
         }
         // Run 21.11. (Diagnose): Ein Log pro Aufruf - aber nur, wenn sich
         // etwas veraendert hat (Dedupe), sonst flutet jeder Layout-Pass
@@ -1267,21 +1296,93 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         }
     }
 
-    /// Pan-Gesture fuer eine Mini-Kachel attachen.
+    /// Gestures fuer eine Mini-Kachel attachen: Pan (Verschieben), Pinch
+    /// und Doppel-Tap (Verkleinern/Groesse, Run 04.12.).
     /// Run 21.11. (Attach-Robustheit): Idempotent statt Set-Guard - falls
     /// eine Kachel (z. B. nach Re-Offer/Neuerzeugung in onRemoteVideo)
     /// einen NEUEN Container bekommt, wuerde der alte Set-Eintrag den
     /// Attach am neuen Container blockieren und der Drag waere tot. Jetzt:
-    /// bestehenden Pan mit gleichem Namen entfernen und frisch anhaengen.
-    private func attachMiniPan(to view: UIView, key: String) {
+    /// bestehende Gestures mit gleichem Namen entfernen und frisch
+    /// anhaengen. Alle drei koexistieren auf demselben Container (Run
+    /// 04.12.): der Pinch startet erst ab 2 Fingern, der Pan bleibt
+    /// Ein-Finger, der Doppel-Tap erfordert 2 Taps - kein Konflikt.
+    private func attachMiniGestures(to view: UIView, key: String) {
         view.gestureRecognizers?
-            .filter { $0.name == key && $0 is UIPanGestureRecognizer }
+            .filter { $0.name == key && ($0 is UIPanGestureRecognizer || $0 is UIPinchGestureRecognizer || $0 is UITapGestureRecognizer) }
             .forEach { view.removeGestureRecognizer($0) }
         let pan = UIPanGestureRecognizer(target: self, action: #selector(miniTilePanned(_:)))
         pan.name = key
         view.addGestureRecognizer(pan)
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(miniTilePinched(_:)))
+        pinch.name = key
+        view.addGestureRecognizer(pinch)
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(miniTileDoubleTapped(_:)))
+        doubleTap.name = key
+        doubleTap.numberOfTapsRequired = 2
+        view.addGestureRecognizer(doubleTap)
         view.isUserInteractionEnabled = true
-        CallDebugLog.log("CallVC", "mini pan attached key=\(key)")
+        CallDebugLog.log("CallVC", "mini gestures attached key=\(key)")
+    }
+
+    /// Run 04.12.: Pinch-Scale einer Mini-Kachel merken (0.5...1.25) und
+    /// sofort anwenden - der naechste Layout-Pass uebernimmt den Wert aus
+    /// miniTileScales, hier geht es nur um die unmittelbare Rueckmeldung.
+    @objc private func miniTilePinched(_ gesture: UIPinchGestureRecognizer) {
+        guard let key = gesture.name, tiles[key] != nil else { return }
+        let current = (miniTileScales[key] ?? 1).clamped(to: Self.miniTileScaleRange)
+        let next = (current * gesture.scale).clamped(to: Self.miniTileScaleRange)
+        gesture.scale = 1 // inkrementell - Basis ist der gemerkte Scale
+        guard next != current else { return }
+        miniTileScales[key] = next
+        // Groesse sofort anwenden; Position bleibt (geclampt) erhalten.
+        if let tile = tiles[key] {
+            let frame = tile.container.frame
+            let clampedOrigin = clampedMiniOrigin(frame.origin, size: frame.size,
+                                                  bounds: view.bounds,
+                                                  safeTop: view.safeAreaInsets.top,
+                                                  safeBottom: view.safeAreaInsets.bottom)
+            tile.container.frame = CGRect(origin: clampedOrigin, size: frame.size)
+        }
+        if gesture.state == .ended || gesture.state == .cancelled {
+            CallDebugLog.log("CallVC", "mini pinch ENDED key=\(key) scale=\(next)")
+        }
+    }
+
+    /// Run 04.12.: Doppel-Tap schaltet zwischen klein (0.6) und Default
+    /// (1.0) - Fallback fuer den Fall, dass der Pinch auf dem kleinen
+    /// Element mit zwei Fingern unpraktisch ist.
+    @objc private func miniTileDoubleTapped(_ gesture: UITapGestureRecognizer) {
+        guard let key = gesture.name, tiles[key] != nil else { return }
+        let current = (miniTileScales[key] ?? 1).clamped(to: Self.miniTileScaleRange)
+        let next: CGFloat = current < 0.95 ? 1.0 : 0.6
+        miniTileScales[key] = next
+        // Skalierten Frame sofort setzen; der naechste Layout-Pass
+        // bestaetigt die Groesse aus miniTileScales.
+        if let tile = tiles[key] {
+            let base = miniTileSize(bounds: view.bounds.size)
+            let size = CGSize(width: base.width * next, height: base.height * next)
+            let origin = clampedMiniOrigin(tile.container.frame.origin, size: size,
+                                           bounds: view.bounds,
+                                           safeTop: view.safeAreaInsets.top,
+                                           safeBottom: view.safeAreaInsets.bottom)
+            UIView.animate(withDuration: 0.2) {
+                tile.container.frame = CGRect(origin: origin, size: size)
+            }
+        }
+        CallDebugLog.log("CallVC", "mini double-tap key=\(key) scale=\(next)")
+    }
+
+    /// Run 04.12.: Origin einer Mini-Kachel an die Screen-Bounds clampen
+    /// (Safe-Area oben, Control-Reserve unten) - verhindert nach Rotation
+    /// eine Lage außerhalb des sichtbaren Bereichs.
+    private func clampedMiniOrigin(_ origin: CGPoint, size: CGSize, bounds: CGRect,
+                                   safeTop: CGFloat, safeBottom: CGFloat) -> CGPoint {
+        let inset: CGFloat = 16
+        let bottomReserve: CGFloat = 120
+        let maxX = max(0, bounds.width - size.width - inset)
+        let maxY = max(0, bounds.height - safeTop - safeBottom - bottomReserve - size.height)
+        return CGPoint(x: min(max(origin.x, 0), maxX),
+                       y: min(max(origin.y, safeTop), maxY))
     }
 
     /// Ziehen einer Mini-Kachel mit Snap in die nächstgelegene Ecke.
@@ -1343,6 +1444,10 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             UIView.animate(withDuration: 0.2) {
                 tile.container.frame = target
             }
+            // Run 04.12.: Zielposition persistieren - layoutScreenShareMinis
+            // wendet sie in jedem Layout-Pass (geclampt) an, statt den
+            // Frame aus der Default-Ecke neu abzuleiten (Drag-Override).
+            miniTileRestOrigins[key] = target.origin
             // Run 21.11. (Diagnose): Ende inkl. angesnappter Ecke.
             CallDebugLog.log("CallVC", "mini pan ENDED key=\(key) corner=\(sharerMiniCorner)")
         default:
@@ -1889,5 +1994,14 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         audioSession.lockForConfiguration()
         try? audioSession.setActive(false)
         audioSession.unlockForConfiguration()
+    }
+}
+
+/// Run 04.12.: Clamp-Helfer fuer den Mini-Kachel-Scale (0.5...1.25 des
+/// Default-Maßes) - als CGFloat-Extension, damit ihn die Gesture-Handler
+/// direkt auf Skalarwerten nutzen koennen.
+private extension CGFloat {
+    func clamped(to range: ClosedRange<CGFloat>) -> CGFloat {
+        min(max(self, range.lowerBound), range.upperBound)
     }
 }
