@@ -1108,7 +1108,12 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         let localSuper: String
         if localContainer.superview === chromeContentView { localSuper = "chrome" }
         else if localContainer.superview === tilesContentView { localSuper = "tiles" }
-        else { localSuper = "other(\(localContainer.superview.map { String(describing: type(of: $0)) }) ?? "nil")" }
+        else {
+            // Run 05.12.: Closure-Braces in String-Interpolation brechen den
+            // Parser (Consecutive statements) - Typ-Name daher vorab bauen.
+            let type = localContainer.superview.map { String(describing: type(of: $0)) } ?? "nil"
+            localSuper = "other(\(type))"
+        }
         let arrangementFrame = (foldedArrangement as? UIViewController)?.view.frame ?? .zero
         CallDebugLog.log("Fold", "PoseLayout-Detail pose=\(isFoldedPortrait ? "portraitFolded" : "bookFolded") "
                                + "localSuper=\(localSuper) local=\(localContainer.frame) "
