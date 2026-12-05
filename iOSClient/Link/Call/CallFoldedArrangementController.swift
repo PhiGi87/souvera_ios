@@ -200,7 +200,8 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
         }
         CallDebugLog.log("Fold", "layout pose=\(pose == .portraitFolded ? "portrait" : "book") "
                                + "root=\(view.bounds) tiles=\(tilesContentView.frame) "
-                               + "chrome=\(chromeContentView.frame) chat=\(chatContentView.frame)")
+                               + "chrome=\(chromeContentView.frame) chat=\(chatContentView.frame) "
+                               + "composite=\(composite.frame)")
         onPoseLayout()
     }
 }

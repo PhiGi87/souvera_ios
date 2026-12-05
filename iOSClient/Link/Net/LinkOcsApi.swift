@@ -758,11 +758,24 @@ actor LinkOcsApi {
     }
 
     func callParticipants(token: String) async -> [LinkCallParticipant] {
-        guard let body = await get("\(base)/api/v4/room/\(token)/participants"),
-              let data = body.data(using: .utf8),
-              let env = try? decoder.decode(OcsEnvelope<[CallParticipant]>.self, from: data) else { return [] }
+        // Run 05.12. (Diagnose Build 202612041956, Log etluaabe71): Der
+        // Teilnehmer-Poll lieferte JEDES Mal eine leere Liste - deshalb
+        // jetzt Status/Rohtag im Transport (logLabel) UND hier die
+        // geparste Anzahl je Filterstufe plus je Teilnehmer
+        // sessionId-Praefix|inCall. So ist erkennbar, OB die Antwort
+        // Eintraege enthaelt und welche Filterstufe sie aussortiert.
+        let raw = await get("\(base)/api/v4/room/\(token)/participants", logLabel: "callParticipants")
+        guard let body = raw, let data = body.data(using: .utf8) else {
+            CallDebugLog.log("OCS", "callParticipants: keine Antwort (nil) - Transport-/Statusfehler")
+            return []
+        }
+        guard let env = try? decoder.decode(OcsEnvelope<[CallParticipant]>.self, from: data) else {
+            CallDebugLog.log("OCS", "callParticipants: DECODE fehlgeschlagen body='\(body.prefix(300))'")
+            return []
+        }
+        let parsed = env.ocs.data ?? []
         let deletedNames = ["Deleted user", "Gelöschter Benutzer", "Gelöschte Benutzerin", "Deleted user (Guest)", "Gelöschter Benutzer (Gast)"]
-        return (env.ocs.data ?? [])
+        let participants = parsed
             .filter { ($0.inCall ?? 0) != 0 }
             .filter { $0.actorType != "deleted_users" }
             .compactMap { participant -> LinkCallParticipant? in
@@ -774,11 +787,17 @@ actor LinkOcsApi {
                                            displayName: name,
                                            inCall: participant.inCall ?? 0)
             }
+        // Run 05.12.: Je Teilnehmer sessionId-Praefix|inCall - das inCall-
+        // Bitflag (Bit 1 = Audio) treibt den Mic-Indikator der Kacheln.
+        CallDebugLog.log("OCS", "callParticipants: geparst=\(parsed.count) "
+                               + "nachFilter=\(participants.count) "
+                               + participants.map { "\($0.sessionId.prefix(10))|inCall=\($0.inCall)" }.joined(separator: " "))
+        return participants
     }
 
     // MARK: - HTTP plumbing
 
-    private func get(_ url: String, longPoll: Bool = false) async -> String? {
+    private func get(_ url: String, longPoll: Bool = false, logLabel: String? = nil) async -> String? {
         let used = longPoll ? longPollSession : session
         let maxAttempts = longPoll ? 1 : 3
         for attempt in 0..<maxAttempts {
@@ -786,6 +805,15 @@ actor LinkOcsApi {
             do {
                 let (data, response) = try await used.data(for: req)
                 guard let http = response as? HTTPURLResponse else { return nil }
+                // Run 05.12. (Diagnose Build 202612041956, Log etluaabe71):
+                // Die OCS-Teilnehmerliste kam LEER an - ohne Status/Rohtag
+                // war nicht erkennbar, ob 4xx, leeres data oder Decode-
+                // Problem dahintersteckt. Bei gelabelten Polls jetzt Status,
+                // Groesse und Body-Praefix (300 Zeichen) mitloggen.
+                if let logLabel {
+                    let text = String(data: data, encoding: .utf8) ?? "<kein UTF-8>"
+                    CallDebugLog.log("OCS", "\(logLabel) status=\(http.statusCode) bytes=\(data.count) body='\(text.prefix(300))'")
+                }
                 if http.statusCode == Self.notModified {
                     // Run 15.09.: 304 beim Lang-Poll heißt "Timeout ohne
                     // neue Nachrichten" - ein ERFOLG, kein Fehler. Als

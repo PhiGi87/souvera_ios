@@ -157,9 +157,16 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         /// ueber dem Avatar-Overlay sichtbar (Rotation haengt das Overlay
         /// sonst nach vorn).
         private func updateMicIndicator() {
+            let wasHidden = micIndicator.isHidden
             micIndicator.isHidden = !isAudioMuted
             if isAudioMuted {
                 container.bringSubviewToFront(micIndicator)
+            }
+            // Run 05.12. (Diagnose Build 202612041956): Sichtbarkeits-
+            // wechsel kurz loggen - nur bei Aenderung, sonst flutet der
+            // didSet-Observer bei jedem Layout-Pass das Log.
+            if wasHidden != micIndicator.isHidden {
+                CallDebugLog.log("CallVC", "mic-indicator session=\(session.prefix(10)) -> \(isAudioMuted ? "visible" : "hidden")")
             }
         }
 
@@ -1059,6 +1066,22 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         CallDebugLog.log("Fold", "PoseLayout selfView frame=\(localContainer.frame) "
                                + "inChrome=\(localContainer.superview === chromeContentView) "
                                + "tiles=\(tilesContentView.bounds)")
+        // Run 05.12. (Diagnose Build 202612041956, "linke Haelfte komplett
+        // schwarz im Landscape"): Der bookFolded-Pfad hatte bisher keine
+        // Logs ueber den Container-Verbleib der Eigenansicht und die
+        // tilesContentView-Bounds. Jetzt bei JEDEM Posen-Layout: Pose,
+        // Superview der Eigenansicht (chrome/tiles/other), deren Frames
+        // und der Frame des Arrangement-Roots - so ist erkennbar, ob ein
+        // Container im falschen Parent bzw. mit stale/.zero-Frames haengt.
+        let localSuper: String
+        if localContainer.superview === chromeContentView { localSuper = "chrome" }
+        else if localContainer.superview === tilesContentView { localSuper = "tiles" }
+        else { localSuper = "other(\(localContainer.superview.map { String(describing: type(of: $0)) }) ?? "nil")" }
+        let arrangementFrame = (foldedArrangement as? UIViewController)?.view.frame ?? .zero
+        CallDebugLog.log("Fold", "PoseLayout-Detail pose=\(isFoldedPortrait ? "portraitFolded" : "bookFolded") "
+                               + "localSuper=\(localSuper) local=\(localContainer.frame) "
+                               + "tilesFrame=\(tilesContentView.frame) tilesBounds=\(tilesContentView.bounds) "
+                               + "chromeFrame=\(chromeContentView.frame) arrangement=\(arrangementFrame)")
         layoutTiles()
         // Run 04.12.: Rotation verliert die Avatar-Overlays der Kacheln
         // ohne laufendes Video (gleiche Bug-Klasse wie "schwarzer Screen
@@ -1892,8 +1915,17 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     /// dem Container weg - kein Ghost-Icon.
     func onRemoteAudioMuted(session: String, roomType: String, muted: Bool) {
         DispatchQueue.main.async {
+            // Run 05.12. (Diagnose Build 202612041956): Bisher gab es hier
+            // KEINEN Log - unklar blieb, ob tiles[key] matcht oder leer
+            // ist. Key-Berechnung VOR dem Setzen loggen (tileFound), nach
+            // dem Setzen den Resultatszustand.
             let key = Self.key(session: session, roomType: roomType)
+            let tileFound = self.tiles[key] != nil
+            CallDebugLog.log("CallVC", "mic-cb session=\(session.prefix(10)) roomType=\(roomType) muted=\(muted) tileFound=\(tileFound) key=\(key.prefix(16))")
             self.tiles[key]?.isAudioMuted = muted
+            if tileFound, let tile = self.tiles[key] {
+                CallDebugLog.log("CallVC", "mic-cb applied session=\(session.prefix(10)) isAudioMuted=\(tile.isAudioMuted)")
+            }
         }
     }
 
