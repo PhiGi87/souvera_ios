@@ -202,6 +202,12 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
                                + "root=\(view.bounds) tiles=\(tilesContentView.frame) "
                                + "chrome=\(chromeContentView.frame) chat=\(chatContentView.frame) "
                                + "composite=\(composite.frame)")
+        // Run 05.12. (Fix "halber Screen schwarz beim Drehen", Build
+        // 202612041956): Die Container-Frames muessen FINAL sein, BEVOR
+        // onPoseLayout die Kacheln platziert - ohne erzwungenen Layout-
+        // Durchlauf las der Owner (handleFoldedPoseLayout/layoutTiles)
+        // stale bzw. .zero Bounds und die Landscape-Haelfte blieb schwarz.
+        view.layoutIfNeeded()
         onPoseLayout()
     }
 }

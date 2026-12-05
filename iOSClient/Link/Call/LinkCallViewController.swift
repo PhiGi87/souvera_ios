@@ -159,12 +159,15 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         private func updateMicIndicator() {
             let wasHidden = micIndicator.isHidden
             micIndicator.isHidden = !isAudioMuted
-            if isAudioMuted {
-                container.bringSubviewToFront(micIndicator)
-            }
-            // Run 05.12. (Diagnose Build 202612041956): Sichtbarkeits-
-            // wechsel kurz loggen - nur bei Aenderung, sonst flutet der
-            // didSet-Observer bei jedem Layout-Pass das Log.
+            // Run 05.12. (Fix "Mic-Icons unsichtbar", Build 202612041956):
+            // bringSubviewToFront JEDES Mal - showOverlay() haengt das
+            // Avatar-Overlay per bringSubviewToFront WIEDER nach vorn, das
+            // Mic-Icon lag danach unter dem Overlay und war unsichtbar
+            // (alle Kacheln im Feedback-Screenshot zeigen das Overlay).
+            // Beim nicht gemuteten Icon ist der Aufruf harmlos (hidden).
+            container.bringSubviewToFront(micIndicator)
+            // Run 05.12. (Diagnose): Sichtbarkeitswechsel kurz loggen - nur
+            // bei Aenderung, sonst flutet der didSet-Observer das Log.
             if wasHidden != micIndicator.isHidden {
                 CallDebugLog.log("CallVC", "mic-indicator session=\(session.prefix(10)) -> \(isAudioMuted ? "visible" : "hidden")")
             }
@@ -179,6 +182,10 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             // Overlay IMMER vor das Video legen - sonst kann ein schwarzer,
             // noch nicht rendernder VideoView den Avatar verdecken.
             container.bringSubviewToFront(overlay)
+            // Run 05.12. (Fix "Mic-Icons unsichtbar"): Das nach vorn
+            // geholte Overlay haengte das Mic-Icon hinten an - bei
+            // gemutetem Mikrofon sofort wieder ueber das Overlay legen.
+            if isAudioMuted { container.bringSubviewToFront(micIndicator) }
             // Fallback: feuert didChangeVideoSize nicht, verschwindet das
             // Overlay spaetestens nach 10s - echtes Video bleibt nie
             // verdeckt (Run 12.09.).
@@ -786,8 +793,18 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             // die verbindliche Verankerung; der manuelle Frame-Sync dient
             // als Sicherheitsnetz fuer den Zustand VOR dem ersten Teardown
             // (translatesAutoresizingMaskIntoConstraints = true).
-            tilesContentView.frame = view.bounds
-            chromeContentView.frame = view.bounds
+            // Run 05.12. (Feedback Build 202612041956): Der Frame-Sync
+            // laeuft NUR, wenn die Container nicht gepinnt sind - mit
+            // aktiven Pins (translatesAutoresizingMaskIntoConstraints
+            // == false) wuerde das manuelle Frame-Setzen gegen Auto Layout
+            // kaempfen. Ohne Pins (Constraint-System noch nicht aktiv)
+            // synchronisiert der Frame die Container mit view.bounds.
+            let pinsActive = tilesContentView.superview === view
+                && !tilesContentView.translatesAutoresizingMaskIntoConstraints
+            if !pinsActive {
+                tilesContentView.frame = view.bounds
+                chromeContentView.frame = view.bounds
+            }
         }
         layoutTiles()
     }
@@ -849,6 +866,12 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
 
     /// Run 27.10.: Dedupe-Marker fuer die Fold-Diagnose (Log nur bei Wechsel).
     private var lastFoldDiagnostic = ""
+
+    /// Run 05.12.: tilesContentView-Bounds des letzten Posen-Layouts -
+    /// Aenderung bedeutet "neue Geometrie nach Rotation", dann muessen
+    /// die Landscape-Frames SOFORT gesetzt werden (nicht erst im
+    /// Sicherheitsnetz fuer .zero-Frames).
+    private var lastPoseTilesBounds: CGRect = .zero
 
     /// Schaltet zwischen flacher Darstellung (wie heute) und der geknickten
     /// Anordnung um. Run 27.10.: CallFoldedArrangementController verwaltet
@@ -1051,8 +1074,17 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             // frisch umgehängter Container noch nie einen Frame bekam
             // (stale .zero nach der Rotation): kompakte 180x135-Kachel
             // unten rechts statt unsichtbarer Null-Frame.
+            // Run 05.12. (Fix "linke Haelfte komplett schwarz", Build
+            // 202612041956): Nicht nur bei .zero-Frames sofort setzen -
+            // auch wenn sich die tilesContentView-Bounds seit dem letzten
+            // Pass geaendert haben (Rotation), bekommt die Eigenansicht
+            // hier direkt einen verifizierten Frame. layoutTiles() laeuft
+            // am Ende dieses Passes und platziert die Kacheln mit den
+            // frischen Bounds (layoutRaster/layoutFocus).
+            let boundsChanged = tilesContentView.bounds != lastPoseTilesBounds
             if localContainer.superview === tilesContentView,
-               localContainer.frame.size == .zero {
+               (localContainer.frame.size == .zero || boundsChanged) {
+                CallDebugLog.log("Fold", "PoseLayout Landscape-Reparatur zeroFrame=\(localContainer.frame.size == .zero) boundsChanged=\(boundsChanged)")
                 localContainer.frame = cornerFrame(
                     corner: localCorner,
                     size: CGSize(width: 180, height: 135),
@@ -1091,6 +1123,9 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         for (_, tile) in tiles where tile.isVideoMuted {
             tile.showOverlay()
         }
+        // Run 05.12.: Bounds dieses Passes als Referenz merken - der
+        // naechste Posen-Wechsel erkennt daraus eine Geometrie-Aenderung.
+        lastPoseTilesBounds = tilesContentView.bounds
     }
 
     private func layoutTiles() {
