@@ -1265,15 +1265,26 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             // eines aktiven Eigenansicht-Drags (localPanActive) bleibt der
             // Frame unangetastet.
             if !localPanActive {
+                // Run 05.12.: Persistierten Pinch-Scale anwenden - sonst
+                // wirft der naechste Layout-Pass die verkleinerte/
+                // vergroesserte Eigenansicht auf die Default-Groesse zurueck.
+                let localScale = (miniTileScales[Self.localMiniKey] ?? 1).clamped(to: Self.miniTileScaleRange)
                 localContainer.frame = cornerFrame(
                     corner: localCorner,
-                    size: CGSize(width: 180, height: 135),
+                    size: CGSize(width: 180 * localScale, height: 135 * localScale),
                     bounds: view.bounds,
                     safeTop: view.safeAreaInsets.top,
                     safeBottom: view.safeAreaInsets.bottom,
                     bottomReserve: 120
                 )
             }
+            // Run 05.12. (Fix "Mini-Kachel-Gesten im Landscape"): Auch die
+            // Eigenansicht-Mini-Kachel braucht Pinch + Doppel-Tap - bisher
+            // hatte sie NUR den Pan aus setupVideoViews, in keiner
+            // Orientierung. Der Pan bleibt der bestehende localViewPanned
+            // (withPan: false, kein doppelter Recognizer); Key ist
+            // localMiniKey, da localContainer nicht in `tiles` lebt.
+            attachMiniGestures(to: localContainer, key: Self.localMiniKey, withPan: false)
         }
     }
 
@@ -1364,13 +1375,15 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     /// anhaengen. Alle drei koexistieren auf demselben Container (Run
     /// 04.12.): der Pinch startet erst ab 2 Fingern, der Pan bleibt
     /// Ein-Finger, der Doppel-Tap erfordert 2 Taps - kein Konflikt.
-    private func attachMiniGestures(to view: UIView, key: String) {
+    private func attachMiniGestures(to view: UIView, key: String, withPan: Bool = true) {
         view.gestureRecognizers?
             .filter { $0.name == key && ($0 is UIPanGestureRecognizer || $0 is UIPinchGestureRecognizer || $0 is UITapGestureRecognizer) }
             .forEach { view.removeGestureRecognizer($0) }
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(miniTilePanned(_:)))
-        pan.name = key
-        view.addGestureRecognizer(pan)
+        if withPan {
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(miniTilePanned(_:)))
+            pan.name = key
+            view.addGestureRecognizer(pan)
+        }
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(miniTilePinched(_:)))
         pinch.name = key
         view.addGestureRecognizer(pinch)
@@ -1379,27 +1392,54 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         doubleTap.numberOfTapsRequired = 2
         view.addGestureRecognizer(doubleTap)
         view.isUserInteractionEnabled = true
-        CallDebugLog.log("CallVC", "mini gestures attached key=\(key)")
+        // Run 05.12. (Diagnose): Attach inkl. Set-Kombination loggen - so
+        // ist im Log erkennbar, wenn eine Mini-Kachel-Instanz (neuer
+        // Container nach Re-Offer/Layoutwechsel) OHNE Gestures bleibt.
+        CallDebugLog.log("CallVC", "mini gestures attached key=\(key) (pan=\(withPan ? "ja" : "nein")/pinch/doubletap)")
     }
+
+    /// Run 05.12.: Key der Eigenansicht-Mini-Kachel im Screenshare - sie
+    /// lebt NICHT in `tiles`, braucht aber dieselben Pinch-/Doppel-Tap-
+    /// Gestures wie die Sharer-Mini-Kachel (der Pan bleibt der bestehende
+    /// localViewPanned aus setupVideoViews).
+    private static let localMiniKey = "local-mini"
 
     /// Run 04.12.: Pinch-Scale einer Mini-Kachel merken (0.5...1.25) und
     /// sofort anwenden - der naechste Layout-Pass uebernimmt den Wert aus
     /// miniTileScales, hier geht es nur um die unmittelbare Rueckmeldung.
     @objc private func miniTilePinched(_ gesture: UIPinchGestureRecognizer) {
-        guard let key = gesture.name, tiles[key] != nil else { return }
+        guard let key = gesture.name else { return }
+        // Run 05.12.: Auch die Eigenansicht-Mini-Kachel bedienen - sie ist
+        // nicht in `tiles` registriert und fiel vorher durch den Guard.
+        let isLocal = key == Self.localMiniKey
+        guard isLocal || tiles[key] != nil else { return }
         let current = (miniTileScales[key] ?? 1).clamped(to: Self.miniTileScaleRange)
         let next = (current * gesture.scale).clamped(to: Self.miniTileScaleRange)
         gesture.scale = 1 // inkrementell - Basis ist der gemerkte Scale
         guard next != current else { return }
         miniTileScales[key] = next
-        // Groesse sofort anwenden; Position bleibt (geclampt) erhalten.
+        // Run 05.12. (Fix "Pinch/Verkleinern geht quer nicht", Build
+        // 202612041956): Die neue Groesse SOFORT anwenden - der alte Code
+        // liess frame.size unveraendert und der sichtbare Effekt wartete
+        // auf den naechsten Layout-Pass. Hochkant kamen die staendig (Knick-
+        // Bewegungen feuern viewDidLayoutSubviews), im ruhenden Landscape
+        // NIE - deshalb "hochkant ok, quer nichts".
+        let base = isLocal
+            ? CGSize(width: 180, height: 135)
+            : miniTileSize(bounds: view.bounds.size)
+        let size = CGSize(width: base.width * next, height: base.height * next)
         if let tile = tiles[key] {
-            let frame = tile.container.frame
-            let clampedOrigin = clampedMiniOrigin(frame.origin, size: frame.size,
+            let clampedOrigin = clampedMiniOrigin(tile.container.frame.origin, size: size,
                                                   bounds: view.bounds,
                                                   safeTop: view.safeAreaInsets.top,
                                                   safeBottom: view.safeAreaInsets.bottom)
-            tile.container.frame = CGRect(origin: clampedOrigin, size: frame.size)
+            tile.container.frame = CGRect(origin: clampedOrigin, size: size)
+        } else if isLocal {
+            let clampedOrigin = clampedMiniOrigin(localContainer.frame.origin, size: size,
+                                                  bounds: view.bounds,
+                                                  safeTop: view.safeAreaInsets.top,
+                                                  safeBottom: view.safeAreaInsets.bottom)
+            localContainer.frame = CGRect(origin: clampedOrigin, size: size)
         }
         if gesture.state == .ended || gesture.state == .cancelled {
             CallDebugLog.log("CallVC", "mini pinch ENDED key=\(key) scale=\(next)")
@@ -1410,21 +1450,34 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     /// (1.0) - Fallback fuer den Fall, dass der Pinch auf dem kleinen
     /// Element mit zwei Fingern unpraktisch ist.
     @objc private func miniTileDoubleTapped(_ gesture: UITapGestureRecognizer) {
-        guard let key = gesture.name, tiles[key] != nil else { return }
+        guard let key = gesture.name else { return }
+        // Run 05.12.: Auch die Eigenansicht-Mini-Kachel bedienen (s. miniTilePinched).
+        let isLocal = key == Self.localMiniKey
+        guard isLocal || tiles[key] != nil else { return }
         let current = (miniTileScales[key] ?? 1).clamped(to: Self.miniTileScaleRange)
         let next: CGFloat = current < 0.95 ? 1.0 : 0.6
         miniTileScales[key] = next
         // Skalierten Frame sofort setzen; der naechste Layout-Pass
         // bestaetigt die Groesse aus miniTileScales.
+        let base = isLocal
+            ? CGSize(width: 180, height: 135)
+            : miniTileSize(bounds: view.bounds.size)
+        let size = CGSize(width: base.width * next, height: base.height * next)
         if let tile = tiles[key] {
-            let base = miniTileSize(bounds: view.bounds.size)
-            let size = CGSize(width: base.width * next, height: base.height * next)
             let origin = clampedMiniOrigin(tile.container.frame.origin, size: size,
                                            bounds: view.bounds,
                                            safeTop: view.safeAreaInsets.top,
                                            safeBottom: view.safeAreaInsets.bottom)
             UIView.animate(withDuration: 0.2) {
                 tile.container.frame = CGRect(origin: origin, size: size)
+            }
+        } else if isLocal {
+            let origin = clampedMiniOrigin(localContainer.frame.origin, size: size,
+                                           bounds: view.bounds,
+                                           safeTop: view.safeAreaInsets.top,
+                                           safeBottom: view.safeAreaInsets.bottom)
+            UIView.animate(withDuration: 0.2) {
+                self.localContainer.frame = CGRect(origin: origin, size: size)
             }
         }
         CallDebugLog.log("CallVC", "mini double-tap key=\(key) scale=\(next)")
