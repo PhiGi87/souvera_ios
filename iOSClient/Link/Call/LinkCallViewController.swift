@@ -806,8 +806,26 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
                 chromeContentView.frame = view.bounds
             }
         }
-        layoutTiles()
+        // Run 13.12. (Churn-Fix, Log evnuaabflo): layoutTiles nur bei
+        // ECHTER Aenderung der Layout-Eingaben. Vorher lief es in JEDEM
+        // Layout-Durchlauf: setFrame der Kacheln markierte dirty, der
+        // naechste Durchlauf lief erneut - eine sich selbst fuetternde
+        // Kette (viewDidLayoutSubviews -> layoutTiles -> setFrames ->
+        // layoutSubviews), zudem fuetterte der Sprecher-Poll (1 s) und
+        // das Signaling staendig neue Pases. Explizite Aenderungen (Kachel
+        // dazu/weg, Layout-Toggle, Teilnehmer-Poll, Video-Toggle) rufen
+        // layoutTiles direkt auf - der Guard spart nur die redundanten
+        // Wiederholungspases.
+        let layoutSignature = "\(view.bounds.size)|\(isFoldedLayoutActive)|\(isFoldedPortrait)|\(layoutMode == .raster)|\(tiles.count)|\(shouldShowLocalView)"
+        if layoutSignature != lastLayoutTilesSignature {
+            lastLayoutTilesSignature = layoutSignature
+            layoutTiles()
+        }
     }
+
+    /// Run 13.12. (Churn-Fix): Signatur der zuletzt via viewDidLayoutSubviews
+    /// angelegten Kacheln - nil = noch nie gelaufen (erster Durchlauf).
+    private var lastLayoutTilesSignature: String?
 
     // MARK: - Geknicktes Call-Erlebnis (eigene Falz-Verwaltung)
 
@@ -867,6 +885,11 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     /// Run 27.10.: Dedupe-Marker fuer die Fold-Diagnose (Log nur bei Wechsel).
     private var lastFoldDiagnostic = ""
 
+    /// Run 13.12. (Churn-Fix): Aufeinanderfolgende Durchlaeufe ohne aktive
+    /// Falz-Region - der Teardown erfolgt erst ab 2 (s. Teardown-Kommentar
+    /// in applyFoldedStateIfNeeded).
+    private var flatDetectionStreak = 0
+
     /// Run 05.12.: tilesContentView-Bounds des letzten Posen-Layouts -
     /// Aenderung bedeutet "neue Geometrie nach Rotation", dann muessen
     /// die Landscape-Frames SOFORT gesetzt werden (nicht erst im
@@ -885,6 +908,14 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             guard let chatViewModel else { return }
             let chatView = LinkChatView(viewModel: chatViewModel, token: token, title: title_)
             let chatHost = UIHostingController(rootView: chatView)
+            // Run 13.12. (Rebuild-Hygiene): Der Chat-Host ist ein echtes
+            // Child-VC des Call-VCs (addChild/didMove) und wird beim
+            // Teardown auch wieder entfernt. Bisher wurde bei JEDEM Rebuild
+            // ein neuer UIHostingController erzeugt und der alte nie
+            // abgemeldet - bei Posen-Flackern ("Arrangement erzeugt/abgebaut"
+            // wiederholt im Log) stapelten sich die SwiftUI-Hosts (Leak +
+            // zusaetzliche Layout-Quellen).
+            addChild(chatHost)
             chatHostController = chatHost
             let arrangement = CallFoldedArrangementController(
                 tilesContentView: tilesContentView,
@@ -936,6 +967,7 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             arrangement.view.frame = view.bounds
             arrangement.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             arrangement.didMove(toParent: self)
+            chatHost.didMove(toParent: self)
             isFoldedLayoutActive = true
         }
 
@@ -949,12 +981,38 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         }
 
         // Zurueck zu flach: Container zurueck in die eigene View.
-        if pose == nil, let arrangement = foldedArrangement {
+        // Run 13.12. (Churn-Fix): ENTRELLT - der Teardown erst nach zwei
+        // hintereinander "flach"-erkannten Durchlaeufen. Der Query
+        // reservedRegions(kind: .division) flackerte im Churn-Szenario
+        // zwischen aktiv/inaktiv; jeder Flip loeste "Arrangement erzeugt/
+        // abgebaut" inkl. Re-Parenting und Constraint-Deaktivierung aus -
+        // der teuerste Teil des Loops. Ein einzelner verlorener Query-Wert
+        // kostet jetzt max. einen Durchlauf Verzoegerung statt eines
+        // kompletten Rebuilds.
+        if pose == nil {
+            flatDetectionStreak += 1
+        } else {
+            flatDetectionStreak = 0
+        }
+        if pose == nil, flatDetectionStreak >= 2, let arrangement = foldedArrangement {
             CallDebugLog.log("Fold", "Arrangement abgebaut")
+            // Run 13.12. (Rebuild-Hygiene): Callback vor dem Abbau abklemmen
+            // - onPoseLayout darf nach willMove/removeFromParent keinen
+            // veralteten Durchlauf mehr anstossen.
+            if #available(iOS 27.1, *) {
+                (arrangement as? CallFoldedArrangementController)?.onPoseLayout = {}
+            }
             arrangement.willMove(toParent: nil)
             arrangement.view.removeFromSuperview()
             arrangement.removeFromParent()
             foldedArrangement = nil
+            // Run 13.12. (Rebuild-Hygiene): Chat-Host als Child-VC sauber
+            // entfernen (s. Kommentar beim Aufbau).
+            if let chatHost = chatHostController {
+                chatHost.willMove(toParent: nil)
+                chatHost.removeFromParent()
+                chatHostController = nil
+            }
             isFoldedLayoutActive = false
             // Run 04.12. (Feedback Build 202612041237, Log etjqaabe7n):
             // "Beim Drehen hoch/quer ist das Display schwarz" - im Flat-Fall
@@ -1047,7 +1105,13 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     /// aufgerufen - die Container-Frames sind final, alle Bounds frisch.
     private func handleFoldedPoseLayout() {
         guard isFoldedLayoutActive else { return }
-        if isFoldedPortrait {
+        let posePortrait = isFoldedPortrait
+        // Run 05.12./13.12.: boundsChanged/poseChanged steuern die
+        // Reparatur und die Overlay-Auffrischung - beides nur bei echter
+        // Geometrie-/Posen-Aenderung, nicht in jedem Durchlauf.
+        let boundsChanged = tilesContentView.bounds != lastPoseTilesBounds
+        let poseChanged = posePortrait != lastPoseWasPortrait
+        if posePortrait {
             // Run 27.10. (Fix "Eigenansicht viel zu klein"): Statt einer
             // festen 180x135-Kachel wird der Bereich oberhalb der Controls
             // moeglichst weitgehend ausgenutzt (4:3, eingepasst, zentriert).
@@ -1081,7 +1145,6 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             // hier direkt einen verifizierten Frame. layoutTiles() laeuft
             // am Ende dieses Passes und platziert die Kacheln mit den
             // frischen Bounds (layoutRaster/layoutFocus).
-            let boundsChanged = tilesContentView.bounds != lastPoseTilesBounds
             if localContainer.superview === tilesContentView,
                (localContainer.frame.size == .zero || boundsChanged) {
                 CallDebugLog.log("Fold", "PoseLayout Landscape-Reparatur zeroFrame=\(localContainer.frame.size == .zero) boundsChanged=\(boundsChanged)")
@@ -1095,16 +1158,12 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
                 )
             }
         }
-        CallDebugLog.log("Fold", "PoseLayout selfView frame=\(localContainer.frame) "
-                               + "inChrome=\(localContainer.superview === chromeContentView) "
-                               + "tiles=\(tilesContentView.bounds)")
         // Run 05.12. (Diagnose Build 202612041956, "linke Haelfte komplett
-        // schwarz im Landscape"): Der bookFolded-Pfad hatte bisher keine
-        // Logs ueber den Container-Verbleib der Eigenansicht und die
-        // tilesContentView-Bounds. Jetzt bei JEDEM Posen-Layout: Pose,
-        // Superview der Eigenansicht (chrome/tiles/other), deren Frames
-        // und der Frame des Arrangement-Roots - so ist erkennbar, ob ein
-        // Container im falschen Parent bzw. mit stale/.zero-Frames haengt.
+        // schwarz im Landscape"): Pose, Superview der Eigenansicht, deren
+        // Frames und der Frame des Arrangement-Roots. Run 13.12. (Churn-
+        // Fix): Nur noch bei AENDERUNG - der Log lief alle ~400 ms im
+        // Endlos-Kreis (12:18:06 bis 12:18:20+ ohne Ende) und war zugleich
+        // das Symptom des Layout-Loops.
         let localSuper: String
         if localContainer.superview === chromeContentView { localSuper = "chrome" }
         else if localContainer.superview === tilesContentView { localSuper = "tiles" }
@@ -1115,23 +1174,36 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             localSuper = "other(\(type))"
         }
         let arrangementFrame = (foldedArrangement as? UIViewController)?.view.frame ?? .zero
-        CallDebugLog.log("Fold", "PoseLayout-Detail pose=\(isFoldedPortrait ? "portraitFolded" : "bookFolded") "
-                               + "localSuper=\(localSuper) local=\(localContainer.frame) "
-                               + "tilesFrame=\(tilesContentView.frame) tilesBounds=\(tilesContentView.bounds) "
-                               + "chromeFrame=\(chromeContentView.frame) arrangement=\(arrangementFrame)")
+        let detailSignature = "pose=\(posePortrait ? "portraitFolded" : "bookFolded") "
+            + "localSuper=\(localSuper) local=\(localContainer.frame) "
+            + "tilesFrame=\(tilesContentView.frame) tilesBounds=\(tilesContentView.bounds) "
+            + "chromeFrame=\(chromeContentView.frame) arrangement=\(arrangementFrame)"
+        if detailSignature != lastPoseDetailSignature {
+            lastPoseDetailSignature = detailSignature
+            CallDebugLog.log("Fold", "PoseLayout-Detail \(detailSignature)")
+        }
         layoutTiles()
         // Run 04.12.: Rotation verliert die Avatar-Overlays der Kacheln
-        // ohne laufendes Video (gleiche Bug-Klasse wie "schwarzer Screen
-        // statt Avatar" nach App-Wechsel, viewDidAppear) - nach JEDEM
-        // Posen-Layout die Overlays erneut zeigen, sonst bleibt der
-        // Tiles-Bereich schwarz, auch zurueck im Portrait.
-        for (_, tile) in tiles where tile.isVideoMuted {
-            tile.showOverlay()
+        // ohne laufendes Video - nach JEDEM Posen-Layout die Overlays
+        // erneut zeigen. Run 13.12. (Churn-Fix): NUR bei echter Geometrie-/
+        // Posen-Aenderung. showOverlay erzeugt pro Kachel einen neuen
+        // 10-s-Fallback-Task - bei jedem Durchlauf waren das fuenf neue
+        // Tasks alle ~400 ms (Task-Churn als weiterer Loop-Treiber).
+        if boundsChanged || poseChanged {
+            for (_, tile) in tiles where tile.isVideoMuted {
+                tile.showOverlay()
+            }
         }
         // Run 05.12.: Bounds dieses Passes als Referenz merken - der
         // naechste Posen-Wechsel erkennt daraus eine Geometrie-Aenderung.
         lastPoseTilesBounds = tilesContentView.bounds
+        lastPoseWasPortrait = posePortrait
     }
+
+    /// Run 13.12. (Churn-Fix): Signatur des letzten PoseLayout-Detail-Logs
+    /// (nur bei Aenderung loggen) und Posen-Merker fuer die Overlay-Loop.
+    private var lastPoseDetailSignature = ""
+    private var lastPoseWasPortrait = false
 
     private func layoutTiles() {
         // Run 27.10. (Fix "nichts ausser Controls im geknickten Hochformat"):
@@ -1734,9 +1806,19 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         let size = CGSize(width: 110, height: 160)
         localContainer.layer.cornerRadius = 8
         localContainer.layer.borderWidth = 0
+        // Run 13.12. (Churn-/Buch-Modus-Fix, Log evnuaabflo): Position aus
+        // dem TILE-Container ableiten (tileLayoutBounds/tileLayoutSafeTop),
+        // nicht aus view.bounds. Im bookFolded-Pose lebt die Eigenansicht
+        // in tilesContentView (Halb-Breite minus Band) - der view.bounds-
+        // basierte Frame lag bei x=825 VOLLIG ausserhalb des 455-pt-
+        // Containers (local=(825,16,110,160) bei tilesFrame 455 pt breit)
+        // und wurde in jedem Durchlauf aufs Neue gesetzt (Frame-Thrash als
+        // Teil des Layout-Loops). Im flachen Modus ist tileLayoutBounds ==
+        // view.bounds - dort aendert sich nichts.
+        let bounds = tileLayoutBounds
         localContainer.frame = CGRect(
-            x: view.bounds.width - size.width - 16,
-            y: view.safeAreaInsets.top + 16,
+            x: bounds.width - size.width - 16,
+            y: tileLayoutSafeTop + 16,
             width: size.width,
             height: size.height
         )
@@ -1848,6 +1930,12 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         session?.setVideoEnabled(isVideoOn)
         videoButton?.setImage(UIImage(systemName: isVideoOn ? "video.fill" : "video.slash.fill"), for: .normal)
         switchCameraButton?.isHidden = !isVideoOn
+        // Run 13.12. (Churn-Fix): layoutTiles läuft nicht mehr in jedem
+        // Layout-Durchlauf (Signature-Guard) - der Video-Toggle muss die
+        // Eigenansicht-Sichtbarkeit (shouldShowLocalView) daher selbst
+        // anstoßen statt auf den nächsten (evtl. nie kommenden) Durchlauf
+        // zu warten.
+        layoutTiles()
         CallDebugLog.log("CallVC", "video \(isVideoOn ? "on" : "off")")
     }
 

@@ -105,25 +105,51 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
         layoutForCurrentPose()
     }
 
-    /// Wendet die Platzierung fuer die Pose an. Nur bei Posen-WECHSEL aktiv:
-    /// Re-Parenting und Self-View-Callbacks laufen sonst bei jedem Layout-
-    /// Durchlauf des Owners. Run 27.10.: Das Layout laeuft SYNCHRON hier -
-    /// setNeedsLayout liess die Frames erst spaeter setzen, waehrend der
-    /// Owner im selben Durchlauf mit stale Bounds weiterrechnete.
+    /// Wendet die Platzierung fuer die Pose an. Run 13.12. (Churn-Fix,
+    /// Log evnuaabflo): apply mit GLEICHER Pose und GLEICHER Band-Geometrie
+    /// ist ein No-op (Merker lastPoseName/lastBand) - kein Selbst-View-
+    /// Umhaengen, kein layoutForCurrentPose, kein Log. Vorher lief bei
+    /// jedem Besitz-Durchlauf die volle Kette und fuetterte den
+    /// ~400-ms-Layout-Loop ("gesamte App stuerzt ab beim oefteren Drehen").
+    /// Nur der Selbst-View-Callback ist an einen echten Posen-WECHSEL
+    /// gebunden; eine veraenderte Band-Geometrie bei gleicher Pose läuft
+    /// ueber layoutForCurrentPose (dessen Merker die veraenderte Geometrie
+    /// erzwingt), ohne die Eigenansicht umzuhaengen.
     func apply(pose: FoldedCallPose) {
-        guard currentPose != pose else { return }
+        let band = divisionBand(vertical: pose == .bookFolded)
+        if pose == currentPose, band == lastBand, view.bounds == lastLayoutBounds {
+            return
+        }
+        let poseChanged = pose != currentPose
         currentPose = pose
-        CallDebugLog.log("Fold", "apply \(pose == .portraitFolded ? "portraitFolded" : "bookFolded")")
-        switch pose {
-        case .portraitFolded:
-            onSelfViewToChrome()
-        case .bookFolded:
-            onSelfViewToTiles()
+        let poseName = pose == .portraitFolded ? "portraitFolded" : "bookFolded"
+        if poseChanged {
+            CallDebugLog.log("Fold", "apply \(poseName)")
+            switch pose {
+            case .portraitFolded:
+                onSelfViewToChrome()
+            case .bookFolded:
+                onSelfViewToTiles()
+            }
         }
         layoutForCurrentPose()
     }
 
     // MARK: - Geometrie
+
+    // Run 13.12. (Churn-Fix): Merker des zuletzt VERBINDLICH angelegten
+    // Posen-Layouts. layoutForCurrentPose bricht ab, wenn Pose, Band und
+    // Bounds unveraendert sind - Frames muessen dann bereits stimmen (sie
+    // werden nur hier gesetzt; der Flat-Teardown ist ein Wechsel zurueck
+    // und baut das Arrangement eh ab).
+    private var lastPoseName: String?
+    private var lastBand = CGRect.zero
+    private var lastLayoutBounds = CGRect.zero
+    /// Re-Entrancy-Guard: view.layoutIfNeeded() im Layout-Durchlauf kann
+    /// synchron viewDidLayoutSubviews (und damit layoutForCurrentPose
+    /// rekursiv) ausloesen - der Merker-Skip fängt das ab, das Flag ist
+    /// das Sicherheitsnetz darunter.
+    private var isPerformingPoseLayout = false
 
     private func place(_ subview: UIView, in parent: UIView) {
         if subview.superview !== parent {
@@ -172,14 +198,12 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
             : CGRect(x: 0, y: bounds.midY - 12, width: bounds.width, height: 24)
     }
 
-    /// Run 13.12.: Dedupe-Signatur des fold-frames-Logs - der Log soll die
-    /// Frame-Berechnung je Pose sichtbar machen, aber nur, wenn sich die
-    /// Werte tatsaechlich aendern (sonst flutet er wie der alte
-    /// PoseLayout-Detail-Spam das Log).
-    private var lastFoldFramesSignature = ""
-
     private func layoutForCurrentPose() {
         guard let pose = currentPose else { return }
+        // Run 13.12. (Churn-Fix): Re-Entrancy-Schutz - layoutIfNeeded()
+        // unten kann synchron viewDidLayoutSubviews ausloesen; ohne Guard
+        // lief der Durchlauf in sich selbst (Teil des ~400-ms-Loops).
+        guard !isPerformingPoseLayout else { return }
         // Run 27.10. (Fix "schwarzer Screen beim Drehen/Knicken"): Ein
         // verzoegerter Layout-Durchlauf nach dem Teardown darf die Container
         // NICHT mehr aus der Call-View in die abgetrennte Hierarchie
@@ -187,10 +211,24 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
         guard view.window != nil, view.superview != nil else { return }
         let bounds = view.bounds
         guard bounds.width > 0, bounds.height > 0 else { return }
-        // Run 13.12.: Das je Pose VERWENDETE Band merken - das fold-frames-
-        // Log zeigt genau diese Geometrie (keine zweite Query, die
-        // abweichen koennte).
-        var usedBand = CGRect.zero
+        let band = divisionBand(vertical: pose == .bookFolded)
+        // Run 13.12. (Churn-Fix, Log evnuaabflo): Gleiche Pose + gleiches
+        // Band + gleiche Bounds = bereits verbindlich angelegt - Frames
+        // muessen stimmen, also KEIN setFrame, KEIN layoutIfNeeded, KEIN
+        // onPoseLayout. Genau diese Wiederholung war der Loop: jeder
+        // Durchlauf loeste den naechsten aus (PoseLayout-Detail alle
+        // ~400 ms bis 12:18:20+ ohne Ende).
+        let poseName = pose == .portraitFolded ? "portraitFolded" : "bookFolded"
+        if poseName == lastPoseName, band == lastBand, bounds == lastLayoutBounds {
+            return
+        }
+        isPerformingPoseLayout = true
+        defer { isPerformingPoseLayout = false }
+        lastPoseName = poseName
+        lastBand = band
+        lastLayoutBounds = bounds
+        // Run 13.12.: Das je Pose VERWENDETE Band ist oben berechnet - das
+        // fold-frames-Log zeigt genau diese Geometrie.
         switch pose {
         case .portraitFolded:
             // Tent-Falte (horizontales Band): Video oben, Controls unten.
@@ -198,8 +236,6 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
             place(chromeContentView, in: view)
             if chatContentView.superview !== nil { chatContentView.removeFromSuperview() }
             if composite.superview !== nil { composite.removeFromSuperview() }
-            let band = divisionBand(vertical: false)
-            usedBand = band
             tilesContentView.frame = CGRect(x: 0, y: 0,
                                             width: bounds.width,
                                             height: max(0, band.minY))
@@ -213,8 +249,6 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
             place(chromeContentView, in: composite)
             place(composite, in: view)
             place(chatContentView, in: view)
-            let band = divisionBand(vertical: true)
-            usedBand = band
             let leftWidth = max(0, band.minX)
             let rightWidth = max(0, bounds.width - band.maxX)
             composite.frame = CGRect(x: 0, y: 0, width: leftWidth, height: bounds.height)
@@ -230,17 +264,12 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
         }
         // Run 13.12. (Diagnose, Log evnuaabflo): fold-frames VOR dem
         // erzwungenen Layout - so zeigt der Log direkt die berechnete
-        // Geometrie je Pose; verglichen mit den Frames NACH dem
-        // layoutIfNeeded erkennt man sofort, wenn etwas (z. B. Auto
-        // Layout) die Frames wieder zerschiest.
-        let poseName = pose == .portraitFolded ? "portraitFolded" : "bookFolded"
-        let framesSignature = "pose=\(poseName) band=\(usedBand) "
-            + "tiles=\(tilesContentView.frame) chrome=\(chromeContentView.frame) "
-            + "chat=\(chatContentView.frame) composite=\(composite.frame)"
-        if framesSignature != lastFoldFramesSignature {
-            lastFoldFramesSignature = framesSignature
-            CallDebugLog.log("Fold", "fold-frames \(framesSignature)")
-        }
+        // Geometrie je Pose. Da der Gesamtdurchlauf oben nur bei echter
+        // Geometrie-Aenderung laeuft, erscheint der Log nur je Aenderung
+        // (kein Spam mehr).
+        CallDebugLog.log("Fold", "fold-frames pose=\(poseName) band=\(band) "
+                              + "tiles=\(tilesContentView.frame) chrome=\(chromeContentView.frame) "
+                              + "chat=\(chatContentView.frame) composite=\(composite.frame)")
         // Run 05.12. (Fix "halber Screen schwarz beim Drehen", Build
         // 202612041956): Die Container-Frames muessen FINAL sein, BEVOR
         // onPoseLayout die Kacheln platziert - ohne erzwungenen Layout-
