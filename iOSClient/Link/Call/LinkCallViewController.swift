@@ -1213,6 +1213,20 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         // (Raster/Fokus zaehlen sie via isFoldedPortrait nicht), versteckt
         // sie aber auch nicht mehr.
         localContainer.isHidden = !shouldShowLocalView
+        // Run 13.12. (Fix "linke Haelfte schwarz - kein Screensharing", Log
+        // evnuaabflo): Kachel-Container werden in der Call-View ERZEUGT
+        // (onRemoteVideo, Index 0) und lagen im gefalteten Zustand UNTER dem
+        // opaken Falz-Controller - Remote-Kacheln und Screenshare waren im
+        // Falz unsichtbar, egal wie korrekt die Container-Frames waren.
+        // Im Falz gehoeren sie in tilesContentView (liegt IM Falz-Controller);
+        // die Mini-Kacheln bleiben bewusst in chromeContentView (Run 23.11).
+        if isFoldedLayoutActive {
+            for tile in tiles.values
+            where tile.container.superview !== tilesContentView
+                && tile.container.superview !== chromeContentView {
+                tilesContentView.addSubview(tile.container)
+            }
+        }
         // Screen-Share bleibt immer groß/vorn (Inhalte lesbar).
         if let screenKey = tiles.keys.sorted().first(where: { tiles[$0]?.roomType == "screen" }),
            let screenTile = tiles[screenKey] {
@@ -1221,6 +1235,22 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             // alle übrigen Kacheln sind im Screenshare ausgeblendet.
             let session = screenKey.components(separatedBy: "|").first ?? ""
             let sharerKey = Self.key(session: session, roomType: "video")
+            // Run 13.12. (Zoom-/Pan-Feature): Verankerung der Screen-Kachel
+            // nach Pose - im FLACHEN Modus IN die Chrome-Ebene (Index 0,
+            // unter den Controls): chrome liegt fullscreen ueber den Kacheln
+            // und verschluckt alle Touches; als Chrome-Subview erreicht die
+            // Kachel den Hit-Test und ihre Gestures feuern (Chrome-Space ==
+            // View-Space, chrome.frame == view.bounds). Im FALZ ueberdeckt
+            // chrome nur die Control-Haelfte - die Kachel gehoert in
+            // tilesContentView (Rueckweg aus dem Flat-Chrome, sonst liefe
+            // der Share nur im 35%-Control-Streifen).
+            if !isFoldedLayoutActive {
+                if screenTile.container.superview !== chromeContentView {
+                    chromeContentView.insertSubview(screenTile.container, at: 0)
+                }
+            } else if screenTile.container.superview !== tilesContentView {
+                tilesContentView.addSubview(screenTile.container)
+            }
             // LANDSCAPE: Screenshare ist DIE einzige Ansicht - Vollbild,
             // kein Strip (Run-Feedback 12.09.) + Mini-Kacheln.
             if tileLayoutBounds.width > tileLayoutBounds.height {
@@ -1229,6 +1259,11 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
                 }
                 screenTile.container.frame = tileLayoutBounds
                 screenTile.container.layer.cornerRadius = 0
+                // Run 13.12.: Zoom/Pan-Gestures an der Screen-Kachel selbst
+                // (idempotent) + gespeicherten Zustand erneut anwenden -
+                // Rotation/Layout-Pases verlieren den Zoom nicht.
+                attachShareZoomGestures(to: screenTile.container, key: screenKey)
+                applyShareZoom(key: screenKey, container: screenTile.container)
                 clearPlaceholderTiles()
                 layoutScreenShareMinis(sharerKey: sharerKey)
                 return
@@ -1643,6 +1678,139 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         }
     }
 
+    // MARK: - Screenshare zoomen/verschieben (Run 13.12.)
+
+    /// Zoom-/Pan-Zustand je Screen-Key (Key = session|screen): Scale
+    /// (1x ... 4x) und Offset des transform-basierten Zooms. Reset bei
+    /// Screen-Ende (onScreenShareEnded) und per Doppel-Tap.
+    private var shareZoomScales: [String: CGFloat] = [:]
+    private var shareZoomOffsets: [String: CGPoint] = [:]
+    /// Basis-Offset des laufenden Pan-Gestures (nil = kein Drag aktiv).
+    private var sharePanBaseOffsets: [String: CGPoint] = [:]
+    private static let shareZoomRange: ClosedRange<CGFloat> = 1.0...4.0
+    private static let shareZoomGesturePrefix = "shareZoom-"
+    /// Run 13.12. (Diagnose): Dedupe-Signatur des Zoom-Logs - nur bei
+    /// Aenderung loggen, sonst flutet jeder Layout-Pass das Log.
+    private var lastShareZoomSignature = ""
+
+    /// Gestures fuer die Screen-Share-Kachel (Vollbild im Landscape-Pfad
+    /// von layoutTiles): Pinch 1x-4x, Ein-Finger-Pan, Doppel-Tap-Reset.
+    /// HIERARCHIE VERIFIZIERT (Run 13.12.): Die Mini-Kacheln (Teilender +
+    /// Eigenansicht) liegen waehrend des Screenshares in chromeContentView
+    /// (layoutScreenShareMinis) - getrennte Views von der Screen-Kachel,
+    /// keine Recognizer-Konflikte in beide Richtungen. Die Screen-Kachel
+    /// selbst wird pose-abhaengig verankert (flach: Chrome-Subview, Falz:
+    /// tilesContentView, s. layoutTiles) und ist dort voll hit-testbar.
+    /// Die Renderer-Subview der Kachel ist reine Anzeige
+    /// (isUserInteractionEnabled = false), das Avatar-Overlay ebenfalls -
+    /// die Kachel-Container-View erhaelt alle Touches. Der bestehende
+    /// Ein-Tap (tileTapped, manueller Fokus) bleibt unberuehrt und ist im
+    /// Landscape harmlos: der Share ist dort bereits Fokus. Idempotent wie
+    /// attachMiniGestures (bestehende Recognizer mit gleichem Namen
+    /// entfernen, frisch anhaengen).
+    private func attachShareZoomGestures(to container: UIView, key: String) {
+        let gestureName = Self.shareZoomGesturePrefix + key
+        container.gestureRecognizers?
+            .filter { $0.name == gestureName && ($0 is UIPanGestureRecognizer || $0 is UIPinchGestureRecognizer || $0 is UITapGestureRecognizer) }
+            .forEach { container.removeGestureRecognizer($0) }
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(shareTilePanned(_:)))
+        pan.name = gestureName
+        // Ein-Finger-Pan: max. 1 Touch, damit der 2-Finger-Pinch sauber
+        // durchkommt (kein recognizer-kaempfen um dieselben Finger).
+        pan.maximumNumberOfTouches = 1
+        container.addGestureRecognizer(pan)
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(shareTilePinched(_:)))
+        pinch.name = gestureName
+        container.addGestureRecognizer(pinch)
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(shareTileDoubleTapped(_:)))
+        doubleTap.name = gestureName
+        doubleTap.numberOfTapsRequired = 2
+        container.addGestureRecognizer(doubleTap)
+        container.isUserInteractionEnabled = true
+    }
+
+    @objc private func shareTilePinched(_ gesture: UIPinchGestureRecognizer) {
+        guard let key = shareZoomKey(of: gesture), let container = gesture.view else { return }
+        let current = (shareZoomScales[key] ?? 1).clamped(to: Self.shareZoomRange)
+        let next = (current * gesture.scale).clamped(to: Self.shareZoomRange)
+        gesture.scale = 1 // inkrementell - Basis ist der gemerkte Scale
+        guard next != current else { return }
+        shareZoomScales[key] = next
+        applyShareZoom(key: key, container: container)
+    }
+
+    @objc private func shareTilePanned(_ gesture: UIPanGestureRecognizer) {
+        guard let key = shareZoomKey(of: gesture), let container = gesture.view else { return }
+        switch gesture.state {
+        case .began:
+            sharePanBaseOffsets[key] = shareZoomOffsets[key] ?? .zero
+        case .changed:
+            guard let base = sharePanBaseOffsets[key] else { return }
+            let t = gesture.translation(in: container)
+            applyShareZoom(key: key, container: container,
+                           proposedOffset: CGPoint(x: base.x + t.x, y: base.y + t.y))
+        case .ended, .cancelled:
+            sharePanBaseOffsets[key] = nil
+        default:
+            break
+        }
+    }
+
+    /// Doppel-Tap: Reset auf 1x, zentriert.
+    @objc private func shareTileDoubleTapped(_ gesture: UITapGestureRecognizer) {
+        guard let key = shareZoomKey(of: gesture), let container = gesture.view else { return }
+        shareZoomScales[key] = 1
+        shareZoomOffsets[key] = .zero
+        sharePanBaseOffsets[key] = nil
+        applyShareZoom(key: key, container: container, animated: true)
+        CallDebugLog.log("CallVC", "share zoom reset key=\(key.prefix(16))")
+    }
+
+    private func shareZoomKey(of gesture: UIGestureRecognizer) -> String? {
+        guard let name = gesture.name, name.hasPrefix(Self.shareZoomGesturePrefix) else { return nil }
+        return String(name.dropFirst(Self.shareZoomGesturePrefix.count))
+    }
+
+    /// Offset so clampen, dass der gezoomte Share die Kachel weiterhin
+    /// voll ueberdeckt (keine schwarzen Raender): bei Scale s bleibt der
+    /// Offset in +-(s-1)/2 der jeweiligen Kante. Bei Scale 1 ist der
+    /// Offset zwingend 0 - das Share bleibt also immer sichtbar.
+    private func clampedShareOffset(_ offset: CGPoint, scale: CGFloat, size: CGSize) -> CGPoint {
+        let maxX = max(0, (scale - 1) * size.width / 2)
+        let maxY = max(0, (scale - 1) * size.height / 2)
+        return CGPoint(x: min(max(offset.x, -maxX), maxX),
+                       y: min(max(offset.y, -maxY), maxY))
+    }
+
+    /// Zustand auf die Kachel anwenden: Transform (Translation im
+    /// Kachel-Space + Scale um den Mittenpunkt) auf den videoView. Der
+    /// Container clippt (clipsToBounds) den Ueberstand sauber ab; der
+    /// Zustand bleibt je Screen-Key erhalten und wird bei jedem Layout-
+    /// Durchlauf (Rotation) erneut angewendet.
+    private func applyShareZoom(key: String, container: UIView, animated: Bool = false, proposedOffset: CGPoint? = nil) {
+        guard let tile = tiles[key], tile.roomType == "screen" else { return }
+        let scale = (shareZoomScales[key] ?? 1).clamped(to: Self.shareZoomRange)
+        let offset = clampedShareOffset(proposedOffset ?? (shareZoomOffsets[key] ?? .zero),
+                                        scale: scale,
+                                        size: container.bounds.size)
+        shareZoomOffsets[key] = offset
+        let transform = CGAffineTransform(translationX: offset.x, y: offset.y)
+            .scaledBy(x: scale, y: scale)
+        let applyTransform = { tile.videoView.transform = transform }
+        if animated {
+            UIView.animate(withDuration: 0.2, animations: applyTransform)
+        } else {
+            applyTransform()
+        }
+        // Run 13.12. (Diagnose): Log nur bei Aenderung.
+        let session = key.components(separatedBy: "|").first ?? ""
+        let signature = "session=\(session.prefix(10)) scale=\(scale) offset=\(offset)"
+        if signature != lastShareZoomSignature {
+            lastShareZoomSignature = signature
+            CallDebugLog.log("CallVC", "share zoom \(signature)")
+        }
+    }
+
     /// Raster: alle Kacheln (remote + Eigenansicht) gleich groß.
     private func layoutRaster() {
         // Run 05.11.: Versteckte Kacheln (z. B. nach Screenshare-Ende)
@@ -1803,18 +1971,22 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
 
     /// Eigenansicht als kleines Floating-Tile (oben rechts).
     private func layoutLocalFloating() {
+        // Run 13.12.: Im gefalteten Hochformat lebt die Eigenansicht in der
+        // Control-Haelfte (Position setzt handleFoldedPoseLayout) - hier
+        // NICHT ueberschreiben (der Frame wuerde sonst in falschem Space
+        // berechnet).
+        if isFoldedPortrait { return }
         let size = CGSize(width: 110, height: 160)
         localContainer.layer.cornerRadius = 8
         localContainer.layer.borderWidth = 0
-        // Run 13.12. (Churn-/Buch-Modus-Fix, Log evnuaabflo): Position aus
-        // dem TILE-Container ableiten (tileLayoutBounds/tileLayoutSafeTop),
-        // nicht aus view.bounds. Im bookFolded-Pose lebt die Eigenansicht
-        // in tilesContentView (Halb-Breite minus Band) - der view.bounds-
-        // basierte Frame lag bei x=825 VOLLIG ausserhalb des 455-pt-
-        // Containers (local=(825,16,110,160) bei tilesFrame 455 pt breit)
-        // und wurde in jedem Durchlauf aufs Neue gesetzt (Frame-Thrash als
-        // Teil des Layout-Loops). Im flachen Modus ist tileLayoutBounds ==
-        // view.bounds - dort aendert sich nichts.
+        // Position aus dem TILE-Container ableiten (tileLayoutBounds/
+        // tileLayoutSafeTop), nicht aus view.bounds. Im bookFolded-Pose
+        // lebt die Eigenansicht in tilesContentView (Halb-Breite minus
+        // Band) - der view.bounds-basierte Frame lag bei x=825 VOLLIG
+        // ausserhalb des 455-pt-Containers (Log evnuaabflo:
+        // local=(825,16,110,160) bei tilesFrame 455 pt breit). Im flachen
+        // Modus ist tileLayoutBounds == view.bounds - dort aendert sich
+        // nichts.
         let bounds = tileLayoutBounds
         localContainer.frame = CGRect(
             x: bounds.width - size.width - 16,
@@ -1822,6 +1994,12 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             width: size.width,
             height: size.height
         )
+        // Run 13.12.: Die Kachel-Container leben jetzt in tilesContentView
+        // (Z-Order nach der Eigenansicht) - im Fokus-Layout muss die
+        // Eigenansicht VOR der Vollbild-Fokus-Kachel bleiben.
+        if localContainer.superview === tilesContentView {
+            tilesContentView.bringSubviewToFront(localContainer)
+        }
     }
 
     /// Vorrang: Screen-Share > aktiver Sprecher > manueller Fokus > zuletzt
@@ -2128,6 +2306,11 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             let key = Self.key(session: session, roomType: roomType)
             guard let tile = self.tiles.removeValue(forKey: key) else { return }
             CallDebugLog.log("CallVC", "remote tile removed (unshareScreen) \(key.prefix(14))")
+            // Run 13.12.: Zoom-/Pan-Zustand der Kachel verwerfen (Reset bei
+            // Screen-Ende) - eine neue Share-Kachel startet bei 1x zentriert.
+            self.shareZoomScales[key] = nil
+            self.shareZoomOffsets[key] = nil
+            self.sharePanBaseOffsets[key] = nil
             tile.container.removeFromSuperview()
             self.layoutTiles()
         }
