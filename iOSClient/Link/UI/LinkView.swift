@@ -1077,12 +1077,26 @@ private struct LinkConversationRow: View {
     @ObservedObject var viewModel: LinkViewModel
     let room: LinkConversation
 
+    /// Run 13.12. (Feedback Build 202612051402): Der aktuell geöffnete
+    /// Raum war in der Raumliste nicht erkennbar (Split-View zeigte kein
+    /// Highlight). `currentRoom` ist gepflegt (LinkViewModel, @Published)
+    /// und gilt in ALLEN Layouts (Split-View-Liste, schmale Liste) - der
+    /// Token-Vergleich reicht, kein separater Route-Stand nötig.
+    private var isActive: Bool {
+        viewModel.currentRoom?.token == room.token
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             avatar
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
-                    Text(room.displayName).font(.body).fontWeight(.medium).lineLimit(1)
+                    Text(room.displayName)
+                        .font(.body)
+                        // Aktiv: deutlicher - Halbfeitt + Brandfarbe.
+                        .fontWeight(isActive ? .semibold : .medium)
+                        .foregroundStyle(isActive ? Color.Souvera.brandPrimaryDeep : Color.primary)
+                        .lineLimit(1)
                     if room.hasCall {
                         Image(systemName: "phone.fill").foregroundStyle(.green).font(.caption)
                     }
@@ -1094,6 +1108,27 @@ private struct LinkConversationRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 4)
         .contentShape(Rectangle())
+        // Dauerhaftes Highlight des aktiven Raums: dezent gefüllter
+        // Hintergrund (Brandfarbe, RoundedRectangle 10) + Leading-Balken.
+        // Beides als background/overlay - das Row-Layout (und damit der
+        // Bestands-Look inaktiver Zeilen) bleibt unverändert.
+        .background {
+            if isActive {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color.Souvera.brandPrimaryDeep.opacity(0.12))
+            }
+        }
+        .overlay(alignment: .leading) {
+            if isActive {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.Souvera.brandPrimaryDeep)
+                    .frame(width: 3, height: 30)
+                    // In den Zeilen-Gutter gerückt (leicht links vom
+                    // Inhalt), damit der Balken nicht über den Avatar
+                    // gezeichnet wird.
+                    .offset(x: -6)
+            }
+        }
     }
 
     /// Nextcloud-Status des 1:1-Gegenuebers (Anzeigename-Mapping; der
