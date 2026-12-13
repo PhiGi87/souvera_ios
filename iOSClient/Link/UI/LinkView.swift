@@ -2198,7 +2198,9 @@ private struct LinkMessageRow: View {
                     Text(parent.actorDisplayName).font(.caption2).fontWeight(.medium)
                     // P68l (1b): Platzhalter im Zitat auflösen (sonst steht
                     // {mention-user1} roh im Text).
-                    Text(parent.resolvedDisplayText).font(.caption2).lineLimit(2)
+                    // Run 13.12.: Inline-Markdown auch im Antwort-Zitat
+                    // (String-Variante des Parsers).
+                    Text(LinkMarkdown.attributed(parent.resolvedDisplayText)).font(.caption2).lineLimit(2)
                 }
                 .foregroundStyle(.secondary)
             }
@@ -2444,14 +2446,20 @@ private struct LinkMessageBubble: View {
                 // Mit Caption den Nachrichtentext zeigen (Talk liefert die
                 // Caption als Nachrichtentext) - sonst "📎 Name".
                 if message.captionText != nil {
-                    Text(message.attributedDisplayText())
+                    // Run 13.12.: Inline-Markdown auch in Datei-Captions.
+                    Text(LinkMarkdown.attributed(message.attributedDisplayText()))
                         .fixedSize(horizontal: false, vertical: true)
                         .souveraOpenURLAction()
                 } else {
                     Text(displayText)
                 }
             } else {
-                Text(message.attributedDisplayText())
+                // Run 13.12. (Feedback Build 202612051402): Markdown-
+                // Inline-Formatierung rendern statt Rohtext mit `**`.
+                // Mention-Pills und Links bleiben erhalten (die Variante
+                // kopiert die Original-Attribute span-weise aus dem
+                // unveränderten Original).
+                Text(LinkMarkdown.attributed(message.attributedDisplayText()))
                     .fixedSize(horizontal: false, vertical: true)
                     .souveraOpenURLAction()
             }
@@ -2630,7 +2638,9 @@ private struct LinkMessageBubble: View {
     @ViewBuilder
     private var captionText: some View {
         if message.captionText != nil {
-            Text(message.attributedDisplayText())
+            // Run 13.12.: Inline-Markdown (fett/kursiv/code) auch in
+            // Captions - wie im Text der Text-Bubble.
+            Text(LinkMarkdown.attributed(message.attributedDisplayText()))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 260, alignment: .leading)
                 .souveraOpenURLAction()
