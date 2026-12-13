@@ -129,6 +129,23 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
         if subview.superview !== parent {
             parent.addSubview(subview)
         }
+        // Run 13.12. (Fix "bookFolded: ZERO-Frames", Build 202612051402,
+        // Log evnuaabflo): Der Flat-Teardown (pinFlatCallContainers im
+        // Call-VC) pinnt tiles/chrome mit NSLayoutConstraint und schaltet
+        // translatesAutoresizingMaskIntoConstraints auf false. Nach dem
+        // Re-Parenting in den Falz-Container sind diese Constraints
+        // verwaist, aber Auto Layout "verwaltet" die Container wegen
+        // translates=false weiter - jeder Layout-Durchlauf (auch der
+        // eigene view.layoutIfNeeded() unten im layoutForCurrentPose!)
+        // rechnete die manuell gesetzten Frames sofort auf .zero bzw.
+        // Degenerates zurueck (tilesFrame=(0,0,0,0), chromeFrame=(0,0,32,0))
+        // und die linke Haelfte blieb schwarz. Der Falz-Modus ist
+        // Frame-basiert (dokumentierte Abweichung, Kopf-Kommentar): die
+        // Container werden hier explizit wieder auf Frame-/Autoresizing-
+        // Verwaltung (true) gestellt, solange sie im Falz leben.
+        if !subview.translatesAutoresizingMaskIntoConstraints {
+            subview.translatesAutoresizingMaskIntoConstraints = true
+        }
     }
 
     /// Falz-Band in View-Koordinaten. Run 27.10.: Explizit nach AKTIVER
@@ -155,6 +172,12 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
             : CGRect(x: 0, y: bounds.midY - 12, width: bounds.width, height: 24)
     }
 
+    /// Run 13.12.: Dedupe-Signatur des fold-frames-Logs - der Log soll die
+    /// Frame-Berechnung je Pose sichtbar machen, aber nur, wenn sich die
+    /// Werte tatsaechlich aendern (sonst flutet er wie der alte
+    /// PoseLayout-Detail-Spam das Log).
+    private var lastFoldFramesSignature = ""
+
     private func layoutForCurrentPose() {
         guard let pose = currentPose else { return }
         // Run 27.10. (Fix "schwarzer Screen beim Drehen/Knicken"): Ein
@@ -164,6 +187,10 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
         guard view.window != nil, view.superview != nil else { return }
         let bounds = view.bounds
         guard bounds.width > 0, bounds.height > 0 else { return }
+        // Run 13.12.: Das je Pose VERWENDETE Band merken - das fold-frames-
+        // Log zeigt genau diese Geometrie (keine zweite Query, die
+        // abweichen koennte).
+        var usedBand = CGRect.zero
         switch pose {
         case .portraitFolded:
             // Tent-Falte (horizontales Band): Video oben, Controls unten.
@@ -172,6 +199,7 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
             if chatContentView.superview !== nil { chatContentView.removeFromSuperview() }
             if composite.superview !== nil { composite.removeFromSuperview() }
             let band = divisionBand(vertical: false)
+            usedBand = band
             tilesContentView.frame = CGRect(x: 0, y: 0,
                                             width: bounds.width,
                                             height: max(0, band.minY))
@@ -179,12 +207,14 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
                                              width: bounds.width,
                                              height: max(0, bounds.height - band.maxY))
         case .bookFolded:
-            // Buch-Falte (vertikales Band): Call-Composite links, Chat rechts.
+            // Buch-Falte (vertikales Band): Call-Composite links (minus
+            // Band), Chat rechts.
             place(tilesContentView, in: composite)
             place(chromeContentView, in: composite)
             place(composite, in: view)
             place(chatContentView, in: view)
             let band = divisionBand(vertical: true)
+            usedBand = band
             let leftWidth = max(0, band.minX)
             let rightWidth = max(0, bounds.width - band.maxX)
             composite.frame = CGRect(x: 0, y: 0, width: leftWidth, height: bounds.height)
@@ -198,15 +228,32 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
                                              width: leftWidth,
                                              height: max(0, composite.bounds.height - videoHeight))
         }
-        CallDebugLog.log("Fold", "layout pose=\(pose == .portraitFolded ? "portrait" : "book") "
-                               + "root=\(view.bounds) tiles=\(tilesContentView.frame) "
-                               + "chrome=\(chromeContentView.frame) chat=\(chatContentView.frame) "
-                               + "composite=\(composite.frame)")
+        // Run 13.12. (Diagnose, Log evnuaabflo): fold-frames VOR dem
+        // erzwungenen Layout - so zeigt der Log direkt die berechnete
+        // Geometrie je Pose; verglichen mit den Frames NACH dem
+        // layoutIfNeeded erkennt man sofort, wenn etwas (z. B. Auto
+        // Layout) die Frames wieder zerschiest.
+        let poseName = pose == .portraitFolded ? "portraitFolded" : "bookFolded"
+        let framesSignature = "pose=\(poseName) band=\(usedBand) "
+            + "tiles=\(tilesContentView.frame) chrome=\(chromeContentView.frame) "
+            + "chat=\(chatContentView.frame) composite=\(composite.frame)"
+        if framesSignature != lastFoldFramesSignature {
+            lastFoldFramesSignature = framesSignature
+            CallDebugLog.log("Fold", "fold-frames \(framesSignature)")
+        }
         // Run 05.12. (Fix "halber Screen schwarz beim Drehen", Build
         // 202612041956): Die Container-Frames muessen FINAL sein, BEVOR
         // onPoseLayout die Kacheln platziert - ohne erzwungenen Layout-
         // Durchlauf las der Owner (handleFoldedPoseLayout/layoutTiles)
         // stale bzw. .zero Bounds und die Landscape-Haelfte blieb schwarz.
+        // Run 13.12.: Zusaetzlich layoutIfNeeded auf den HOST-Views - der
+        // Root ist nach reinen Frame-Zuweisungen ggf. "clean" und wuerde
+        // den Subbaum nicht verbindlich durchrechnen; die Hosts selbst
+        // erzwingen ihre Layout-Subtraeve (Kachel-Host, Controls, Chat).
+        composite.layoutIfNeeded()
+        tilesContentView.layoutIfNeeded()
+        chromeContentView.layoutIfNeeded()
+        if chatContentView.superview != nil { chatContentView.layoutIfNeeded() }
         view.layoutIfNeeded()
         onPoseLayout()
     }
