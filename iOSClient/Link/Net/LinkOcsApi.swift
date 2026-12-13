@@ -764,7 +764,10 @@ actor LinkOcsApi {
                intValue != nil {
                 inCall = intValue
             } else if let stringValue = try? c.decodeIfPresent(String.self, forKey: .inCall) {
-                inCall = stringValue.flatMap(Int.init)
+                // Run 13.12.: Int.init als explizites Closure - die
+                // Overload-Auflösung von flatMap(Int.init) bricht der
+                // Compiler bei Int?-Ziel (CI-Befund 767).
+                inCall = stringValue.flatMap { Int($0) }
             } else {
                 inCall = nil
             }
