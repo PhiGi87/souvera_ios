@@ -95,10 +95,11 @@ enum LinkMarkdown {
         // mutiert, daher bleiben alle Indizes gültig).
         var indices: [AttributedString.Index] = []
         indices.reserveCapacity(plain.count)
-        var idx = base.startIndex
-        while idx != base.endIndex {
-            indices.append(idx)
-            idx = base.index(after: idx)
+        // Run 13.12.: base.index(after:) existiert an AttributedString
+        // nicht (CI-Befund 101) - die CharacterView-Indices liefern die
+        // Positionen sequenziell.
+        for charIndex in base.characters.indices {
+            indices.append(charIndex)
         }
         func slice(_ range: Range<Int>) -> AttributedSubstring {
             let upper = range.upperBound < indices.count ? indices[range.upperBound] : base.endIndex
