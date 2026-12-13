@@ -795,6 +795,23 @@ actor LinkOcsApi {
     }
 
     func callParticipants(token: String) async -> [LinkCallParticipant] {
+        let (ok, participants) = await callParticipantsRaw(token: token)
+        guard ok else { return [] }
+        // Run 04.12.: Nur Teilnehmer mit gesetzten inCall-Bitflags (die
+        // Kacheln/Mic-Indikatoren arbeiten mit diesen).
+        return participants.filter { $0.inCall != 0 }
+    }
+
+    /// Run 13.12. (Feedback Build 202612051402, Log evoeaabflt): Rohvariante
+    /// fuer den Call-Ende-Watchdog im CallVC. Unterschiede zur gefilterten
+    /// Variante:
+    /// - `inCall != 0` wird NICHT gefiltert - der Watchdog muss sehen, dass
+    ///   die eigene Session auf 0 gefallen ist (nach call_ended_everyone
+    ///   steht der eigene Eintrag MIT inCall == 0 noch in der Liste).
+    /// - ok-Flag: Transport-/Decode-Fehler liefern ok=false. Der Watchdog
+    ///   darf das NICHT als Call-Ende werten - sonst wuerden zwei
+    ///   fehlgeschlagene Polls einen lebenden Call beenden.
+    func callParticipantsRaw(token: String) async -> (ok: Bool, participants: [LinkCallParticipant]) {
         // Run 05.12. (Diagnose Build 202612041956, Log etluaabe71): Der
         // Teilnehmer-Poll lieferte JEDES Mal eine leere Liste - deshalb
         // jetzt Status/Rohtag im Transport (logLabel) UND hier die
@@ -804,16 +821,15 @@ actor LinkOcsApi {
         let raw = await get("\(base)/api/v4/room/\(token)/participants", logLabel: "callParticipants")
         guard let body = raw, let data = body.data(using: .utf8) else {
             CallDebugLog.log("OCS", "callParticipants: keine Antwort (nil) - Transport-/Statusfehler")
-            return []
+            return (false, [])
         }
         guard let env = try? decoder.decode(OcsEnvelope<[CallParticipant]>.self, from: data) else {
             CallDebugLog.log("OCS", "callParticipants: DECODE fehlgeschlagen body='\(body.prefix(300))'")
-            return []
+            return (false, [])
         }
         let parsed = env.ocs.data ?? []
         let deletedNames = ["Deleted user", "Gelöschter Benutzer", "Gelöschte Benutzerin", "Deleted user (Guest)", "Gelöschter Benutzer (Gast)"]
         let participants = parsed
-            .filter { ($0.inCall ?? 0) != 0 }
             .filter { $0.actorType != "deleted_users" }
             .compactMap { participant -> LinkCallParticipant? in
                 guard let name = participant.displayName,
@@ -829,7 +845,7 @@ actor LinkOcsApi {
         CallDebugLog.log("OCS", "callParticipants: geparst=\(parsed.count) "
                                + "nachFilter=\(participants.count) "
                                + participants.map { "\($0.sessionId.prefix(10))|inCall=\($0.inCall)" }.joined(separator: " "))
-        return participants
+        return (true, participants)
     }
 
     // MARK: - HTTP plumbing

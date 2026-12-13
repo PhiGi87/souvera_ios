@@ -304,6 +304,12 @@ final class LinkVoIPManager: NSObject {
     }
 
     /// Ends the active call from any surface (banner, CarPlay, ...).
+    /// Run 13.12.: idempotent - `CallSession.hangup()` verlaeuft sich im
+    /// `endedOnce`-Guard, der zweite Aufruf ist ein No-op. Dadurch koennen
+    /// der call_ended-Systemnachricht-Pfad (LinkViewModel) und der neue
+    /// Participants-Flag-Watchdog (LinkCallViewController) parallel
+    /// feuern, ohne dass doppelt aufgelegt wird. `onEnded()` entlaesst
+    /// das Call-UI wie beim regulären Hangup-Pfad (dismiss).
     func endActiveCall() {
         activeSession?.hangup()
     }

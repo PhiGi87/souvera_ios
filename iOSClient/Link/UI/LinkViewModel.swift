@@ -256,6 +256,10 @@ final class LinkViewModel: ObservableObject {
 
     private var api: LinkOcsApi?
     private var pollTask: Task<Void, Never>?
+    /// Run 13.12. (SECOND-LINE): Zeitpunkt des letzten abgeschlossenen
+    /// getMessages-Poll-Durchlaufs - der Monitor in `pollNewMessages` warnt,
+    /// wenn der Poll-Task stirbt (>90 s ohne Abschluss bei aktivem Chat).
+    private var lastChatPollCompletedAt: Date?
     private var lastMessageId: Int64 = 0
     private let cacheBannerGate = SouveraCacheBannerGate()
 
@@ -1290,9 +1294,32 @@ final class LinkViewModel: ObservableObject {
 
     private func pollNewMessages(token: String) async {
         guard let api else { return }
+        // Run 13.12. (Feedback Build 202612051402, Log evoeaabflt,
+        // SECOND-LINE): Der Poll-Task starb nach dem Call-Ende, ohne dass
+        // eine weitere Poll-Zeile kam - deshalb seitdem je Durchlauf der
+        // Abschluss-Zeitpunkt gemerkt und von einem Monitor-Task ueberwacht.
+        // Der eigentliche Schutz gegen steckengebliebene Calls ist der
+        // Participants-Flag-Watchdog im CallVC; hier gibt es nur die
+        // Diagnose-Warnung (>90 s ohne Poll-Abschluss bei aktivem Chat).
+        lastChatPollCompletedAt = Date()
+        let monitor = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard let self else { return }
+                // Nur warnen, solange DIESER Raum noch der aktive Chat ist -
+                // sonst waere eine Warnung nach Route-Wechsel nur Rauschen.
+                guard case let .chat(activeToken, _) = self.route, activeToken == token else { return }
+                if let last = self.lastChatPollCompletedAt,
+                   Date().timeIntervalSince(last) > 90 {
+                    CallDebugLog.log("LinkVM", "chat poll watchdog: no poll completion for >90s while chat \(token.prefix(8)) active - poll task may be dead")
+                }
+            }
+        }
+        defer { monitor.cancel() }
         while !Task.isCancelled, case let .chat(currentToken, _) = route, currentToken == token {
             let result = await api.getMessages(token: token, lastKnownId: lastMessageId, future: true, timeoutSeconds: pollTimeout)
             if Task.isCancelled { return }
+            lastChatPollCompletedAt = Date()
             // Backoff bei Transport-/HTTP-Fehlern: der fruehere Hot-Loop
             // spamte hunderte Requests pro Sekunde (Log dyd2aaa1ba,
             // Offline-Phase). 1s -> 2s -> ... max 30s, Reset bei Erfolg.

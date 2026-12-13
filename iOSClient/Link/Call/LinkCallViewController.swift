@@ -474,12 +474,29 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     private func loadParticipants() {
         Task {
             let api = LinkOcsApi(account: account)
-            let participants = await api.callParticipants(token: token)
+            // Run 13.12. (Feedback Build 202612051402, Log evoeaabflt):
+            // Roh-Variante mit ok-Flag - der Call-Ende-Watchdog unten muss
+            // zwischen "Transport-/Decode-Fehler" (ok=false -> KEINE
+            // Watchdog-Bestätigung) und einer echten Antwort unterscheiden,
+            // sonst würden zwei fehlgeschlagene Polls einen lebenden Call
+            // beenden. Ohne inCall-Filter: der Watchdog sieht, dass die
+            // eigene Session auf 0 gefallen ist.
+            let result = await api.callParticipantsRaw(token: token)
+            guard result.ok else {
+                CallDebugLog.log("CallVC", "callParticipants: fetch failed - watchdog strike not evaluated")
+                return
+            }
+            let participants = result.participants
+                .filter { $0.inCall != 0 }
                 .filter { $0.userId != account.username }
             // Run 05.10. (Diagnose): Namen je Session loggen - Quelle für
             // unerklärliche Kachel-Namen ("Gelöschter Benutzer") finden.
             CallDebugLog.log("CallVC", "callParticipants: \(participants.map { "\($0.sessionId.prefix(10))|\($0.displayName.prefix(20))" }.joined(separator: " "))")
             await MainActor.run {
+                // ZUERST der Watchdog (unabhaengig davon, ob sich die
+                // Kachel-Liste geaendert hat), dann die bestehende
+                // Kachel-/Mic-Logik.
+                evaluateCallEndWatchdog(rawParticipants: result.participants)
                 if participants != callParticipants {
                     callParticipants = participants
                     // Run 04.12. (Feedback Build 202612041237): Mic-Mute-
@@ -506,6 +523,71 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
                     refreshAvatars()
                 }
             }
+        }
+    }
+
+    // MARK: - Run 13.12.: Call-Ende-Watchdog ueber die Teilnehmer-Flags
+
+    /// Aufeinanderfolgende Bestätigungen (2 Polls = ~20 s) gegen Flackern -
+    /// bewusst NICHT ueber Minuten (das war der Bug).
+    private var callEndWatchdogStrikes = 0
+    /// Armierung: der Watchdog zaehlt erst, wenn die eigene Session
+    /// mindestens einmal mit inCall != 0 in der Teilnehmerliste gesehen
+    /// wurde. Sonst koennte die Join-Latenz (eigenes inCall noch nicht am
+    /// Server gesetzt) einen frisch gestarteten Call killen.
+    private var callEndWatchdogArmed = false
+
+    /// Run 13.12. (Feedback Build 202612051402, Log evoeaabflt): Der
+    /// Chat-Poll (getMessages) starb nach dem Call-Ende (13:30:56) - die
+    /// call_ended_everyone-Systemnachricht lief NIE in die bestehende
+    /// Behandlung im LinkViewModel und die App blieb im Call-UI mit toter
+    /// Medienverbindung. Der Teilnehmer-Poll (alle 10 s) lief WEITER und
+    /// zeigt das Ende zuverlaessig ueber die inCall-Bitflags: die Antwort
+    /// 13:31:11 traegt `"inCall":0` (niemand mehr im Call). Diese zweite,
+    /// unabhaengige Ende-Erkennung haengt direkt am Poll, der nachweislich
+    /// weiterlaeuft - auch wenn der Chat-Poll tot ist.
+    ///
+    /// Dedupe mit dem call_ended-Systemnachricht-Pfad: `endActiveCall`
+    /// ruft `CallSession.hangup()` auf, das ueber den `endedOnce`-Guard
+    /// idempotent ist - wer zuerst kommt (Systemnachricht ODER Watchdog)
+    /// beendet den Call, der zweite Aufruf ist ein No-op. `onEnded()`
+    /// entlaesst das Call-UI wie beim regulären Hangup-Pfad
+    /// (`closeCallUI` -> dismiss).
+    private func evaluateCallEndWatchdog(rawParticipants: [LinkOcsApi.LinkCallParticipant]) {
+        guard LinkVoIPManager.shared.hasActiveCall(for: token) else {
+            callEndWatchdogStrikes = 0
+            return
+        }
+        // Eigene Session erkennen: OCS-SessionId == Signaling-SessionId
+        // (gleiches Mapping wie bei den Kacheln, Praefix-Fallback fuer
+        // Servervarianten); Fallback ueber die eigene userId (deckt
+        // Reconnects ab, bei denen die Signaling-Session-Id wechselt).
+        let ownSessionId = session?.ownSessionId ?? ""
+        let ownEntry = rawParticipants.first { participant in
+            (!ownSessionId.isEmpty
+                && (participant.sessionId == ownSessionId
+                    || participant.sessionId.hasPrefix(ownSessionId)
+                    || ownSessionId.hasPrefix(participant.sessionId)))
+                || (!account.username.isEmpty && participant.userId == account.username)
+        }
+        if (ownEntry?.inCall ?? 0) != 0 {
+            // Eigene Session (noch) aktiv im Call: armieren und Strikes
+            // zuruecksetzen.
+            callEndWatchdogArmed = true
+            callEndWatchdogStrikes = 0
+            return
+        }
+        guard callEndWatchdogArmed else {
+            CallDebugLog.log("CallVC", "call-end watchdog: own session not seen inCall yet - not armed, no strike")
+            return
+        }
+        callEndWatchdogStrikes += 1
+        if callEndWatchdogStrikes >= 2 {
+            callEndWatchdogStrikes = 0
+            CallDebugLog.log("CallVC", "call-end watchdog: own session no longer in participants (inCall flags) - ending call")
+            LinkVoIPManager.shared.endActiveCall()
+        } else {
+            CallDebugLog.log("CallVC", "call-end watchdog: own session no longer in participants (inCall flags) - strike \(callEndWatchdogStrikes)/2")
         }
     }
 

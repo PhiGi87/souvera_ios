@@ -99,7 +99,11 @@ final class CallSession: NSObject, HpbSignalingListener {
     }
     private var requestedOffers: Set<String> = []
     private var pendingIceServers: [RTCIceServer] = []
-    fileprivate var ownSessionId = ""
+    /// Run 13.12.: vom Call-Ende-Watchdog (LinkCallViewController) lesbar -
+    /// die eigene Signaling-Session-Id ist der Anker, um den eigenen
+    /// Teilnehmer-Eintrag in der OCS-Teilnehmerliste zu erkennen.
+    /// Setter bleibt auf die Klasse beschraenkt (private(set)).
+    private(set) var ownSessionId = ""
     private var mcuActive = false
     private var endedOnce = false
     private let silent: Bool
