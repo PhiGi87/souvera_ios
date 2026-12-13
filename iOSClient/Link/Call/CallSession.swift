@@ -869,6 +869,13 @@ final class CallSession: NSObject, HpbSignalingListener {
         webRtc.switchCamera()
     }
 
+    /// Run 13.12.: Aktuelle Kameraposition (true = Frontkamera) fuer den
+    /// lokalen Preview-Flip der Eigenansicht im Call-VC - der Wire-Stream
+    /// ist ungespiegelt, das Selbstbild spiegelt nur die lokale Wiedergabe.
+    var isUsingFrontCamera: Bool {
+        webRtc.isUsingFrontCamera
+    }
+
     func setVideoEnabled(_ enabled: Bool) {
         CallDebugLog.log("CallSession", "setVideoEnabled \(enabled)")
         if enabled {

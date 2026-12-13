@@ -2239,6 +2239,9 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
 
     @objc private func switchCamera() {
         session?.switchCamera()
+        // Run 13.12.: Schoenspiegel der Eigenansicht an die neue
+        // Kameraposition anpassen (Front gespiegelt, Rueck ungespiegelt).
+        updateLocalPreviewMirroring()
         CallDebugLog.log("CallVC", "switch camera")
     }
 
@@ -2292,6 +2295,22 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
 
     // MARK: - CallSessionCallbacks
 
+    /// Run 13.12. (Feedback Build 202612131300): Lokale Eigenansicht
+    /// horizontal spiegeln (Schoenspiegel, talk-web/FaceTime-Konvention).
+    /// Der Wire-Stream ist seit dem Entspiegeln in WebRtcClient
+    /// (applyCaptureRotation) ungespiegelt - ohne Flip wirkte das
+    /// Selbstbild fuer den Nutzer seitenverkehrt. Die Transform greift
+    /// NUR an der lokalen Wiedergabe (localView rendert den eigenen
+    /// Track) und NUR bei Frontkamera; Remote-Kacheln bleiben
+    /// unberuehrt (deren Zoom-Transform ist an tile.videoView, nicht
+    /// an localView). Zustand via CallSession.isUsingFrontCamera
+    /// (Poll nach Setup/Kamera-Wechsel - der Kamera-Tausch ist ein
+    /// expliziter Nutzer-Tap, kein Hintergrund-Ereignis).
+    private func updateLocalPreviewMirroring() {
+        let mirrored = session?.isUsingFrontCamera ?? true
+        localView.transform = mirrored ? CGAffineTransform(scaleX: -1, y: 1) : .identity
+    }
+
     func onVideoPermissionDenied() {
         DispatchQueue.main.async {
             self.videoButton?.setImage(UIImage(systemName: "video.slash.fill"), for: .normal)
@@ -2308,6 +2327,9 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
                 track.add(self.localView)
                 self.switchCameraButton?.isHidden = false
             }
+            // Run 13.12.: Schoenspiegel der Eigenansicht initial setzen
+            // (Frontkamera) bzw. zuruecksetzen (Rueckkamera).
+            self.updateLocalPreviewMirroring()
             // Eigenansicht einblenden, sobald der lokale Track da ist: Der
             // erste layoutTiles()-Durchlauf lief noch mit localTrack == nil
             // (Track wird lazy erst nach dem Publisher-Handshake erzeugt)

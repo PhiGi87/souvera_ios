@@ -74,6 +74,12 @@ final class WebRtcClient {
         videoCapturer?.switchCamera()
     }
 
+    /// Run 13.12.: Aktuelle Kameraposition (true = Frontkamera). Der
+    /// Wire-Stream ist ungespiegelt (applyCaptureRotation) - der Call-VC
+    /// nutzt den Zustand, um NUR die lokale Eigenansicht bei Frontkamera
+    /// als Schoenspiegel zu spiegeln.
+    var isUsingFrontCamera: Bool { videoCapturer?.usingFrontCamera ?? true }
+
     /// Run 25.10.: Public-Hook fuer viewWillTransition (Main-Thread).
     func updateOrientation() {
         videoCapturer?.updateRotation()
@@ -98,7 +104,10 @@ private final class ManualVideoCapturer: NSObject, AVCaptureVideoDataOutputSampl
     private let session = AVCaptureSession()
     private let output = AVCaptureVideoDataOutput()
     private let captureQueue = DispatchQueue(label: "souvera.camera.capture")
-    private var usingFrontCamera = true
+    /// Run 13.12.: fileprivate(set), damit WebRtcClient (gleiches File)
+    /// die Kameraposition fuer den lokalen Preview-Flip des Call-VCs
+    /// auslesen kann.
+    fileprivate(set) var usingFrontCamera = true
     private var currentInput: AVCaptureDeviceInput?
     /// Zuletzt angewendeter AVFoundation-Rotationswinkel (Grad).
     private var captureRotationAngle: CGFloat = 90
@@ -200,9 +209,28 @@ private final class ManualVideoCapturer: NSObject, AVCaptureVideoDataOutputSampl
     /// Wendet den zuletzt berechneten Rotationswinkel auf die
     /// AVCaptureConnection an (auch nach Input-Tausch/Konfiguration).
     private func applyCaptureRotation() {
-        if let connection = output.connections.first,
-           connection.isVideoRotationAngleSupported(captureRotationAngle) {
+        guard let connection = output.connections.first else { return }
+        if connection.isVideoRotationAngleSupported(captureRotationAngle) {
             connection.videoRotationAngle = captureRotationAngle
+        }
+        // Run 13.12. (Feedback Build 202612131300): Der Front-Kamera-Buffer
+        // wurde gespiegelt gesendet - AVCapture spiegelt Front-Kamera-
+        // Frames standardmaessig (automaticallyAdjustsVideoMirroring ==
+        // true -> isVideoMirrored == true), genau dieser gespiegelte
+        // Buffer ging an WebRTC raus. Remote sah die Bewegung seiten-
+        // verkehrt (Nutzer bewegt Handy links, Bild geht rechts). Der
+        // Wire-Stream ist jetzt ungespiegelt (talk-web/FaceTime-
+        // Konvention); die lokale Eigenansicht spiegelt der Call-VC
+        // selbst (Schoenspiegel-Transform, updateLocalPreviewMirroring).
+        // Bei der Rueckkamera ist Mirroring ohnehin false - explizit
+        // false setzen ist harmlos und deckt auch den Wechsel ab. Nach
+        // jedem Input-Tausch (installCameraInput) entsteht die Connection
+        // neu - dieselbe Stelle greift also automatisch wieder.
+        if connection.automaticallyAdjustsVideoMirroring {
+            connection.automaticallyAdjustsVideoMirroring = false
+        }
+        if connection.isVideoMirroredSupported, connection.isVideoMirrored {
+            connection.isVideoMirrored = false
         }
     }
 
