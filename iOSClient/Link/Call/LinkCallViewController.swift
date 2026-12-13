@@ -599,8 +599,21 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     /// Audio-Teilnehmer ohne eigene Kachel: statische Platzhalter, damit
     /// Raster/Fokus bei >2 Teilnehmern alle zeigt.
     private var audioOnlyParticipants: [LinkOcsApi.LinkCallParticipant] {
+        // Run 14.12. (Fix "2x derselbe Teilnehmer beim Screenshare",
+        // Crash-Log 202612131613): Prefix-toleranter Abgleich - die MCU
+        // spiegelt/kuerzt Session-IDs (vgl. ownSessionId-Vergleich unten,
+        // Zeile ~568). Der EXAKTE Vergleich liess einen Teilnehmer mit
+        // eigener Kachel als "audio-only" durchrutschen: Platzhalter-Kachel
+        // (Initialen+Name+Mic) UND Kamera-Kachel = 2 Kacheln derselben
+        // Person. Gleiches Match-Regel-Werk wie beim Own-Session-Vergleich.
         let tiled = tiledSessions
-        return callParticipants.filter { !tiled.contains($0.sessionId) }
+        return callParticipants.filter { participant in
+            !tiled.contains(where: { tileSession in
+                tileSession == participant.sessionId
+                    || tileSession.hasPrefix(participant.sessionId)
+                    || participant.sessionId.hasPrefix(tileSession)
+            })
+        }
     }
 
     // MARK: - Run 25.09.: Server-Avatare (1:1 wie die Raumliste)
@@ -1512,62 +1525,105 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         // chrome.frame == view.bounds => Chrome-Space == View-Space.
         // (NICHT tileLayoutBounds - im Falz-Modus ist das der
         // Arrangement-Slot mit anderem Ursprung!)
-        let miniSize = miniTileSize(bounds: view.bounds.size)
+        // Run 14.12. (Fix "2x derselbe Teilnehmer"/"große Kachel muss im
+        // Hochkant weg", Crash-Log 202612131613): Mini-Host je Modus -
+        // - Flat: chromeContentView (Controls-Ebene, Chrome-Space ==
+        //   View-Space) - wie bisher.
+        // - bookFolded: tilesContentView (Video-Flaeche der linken Haelfte;
+        //   Chrome ist dort nur der Control-Streifen, die Mini-Kachel lief
+        //   sonst mit view.bounds-Frames in den CHATRAUM). Space =
+        //   tileLayoutBounds/tileLayoutSafe*.
+        // - Hochkant (flat UND portraitFolded): KEINE Sharer-Mini-Kachel -
+        //   der Teilende ist dort bereits als normale Kachel im Strip/
+        //   Fokus sichtbar; die große Kachel neben dem Share war das
+        //   Duplikat desselben Teilnehmers.
+        let landscapeLayout = tileLayoutBounds.width > tileLayoutBounds.height
+        let miniHost: UIView = isFoldedLayoutActive ? tilesContentView : chromeContentView
+        let miniBounds = isFoldedLayoutActive ? tileLayoutBounds : view.bounds
+        let miniSafeTop = isFoldedLayoutActive ? tileLayoutSafeTop : view.safeAreaInsets.top
+        let miniSafeBottom = isFoldedLayoutActive ? tileLayoutSafeBottom : view.safeAreaInsets.bottom
+        let miniSize = miniTileSize(bounds: miniBounds.size)
         if let sharerTile = tiles[sharerKey] {
-            sharerTile.container.isHidden = false
-            sharerTile.container.layer.cornerRadius = 10
-            // Run 23.11.: Idempotent in chromeContentView umhängen.
-            if sharerTile.container.superview !== chromeContentView {
-                chromeContentView.addSubview(sharerTile.container)
-            }
-            chromeContentView.bringSubviewToFront(sharerTile.container)
-            // Run 13.11.: Aktiven Drag respektieren - solange die Kachel
-            // gezogen wird (Eintrag in miniPanOrigins), darf kein Layout-
-            // Pass den Frame aus der gemerkten Ecke überschreiben (das
-            // brach früher mitten im Ziehen die Position).
-            if miniPanOrigins[sharerKey] == nil {
-                // Run 04.12.: Persistierte Drag-Position UND Pinch-Scale
-                // anwenden statt zur Default-Ecke zurückzuwerfen (ursache
-                // des "kann nicht verschieben"-Feedbacks: jeder Layout-
-                // Pass setzte den Frame neu aus sharerMiniCorner). Der
-                // gemerkte Origin wird an die aktuellen Bounds geclampt,
-                // damit eine Rotation die Kachel nicht aus dem Screen
-                // schiebt.
-                let scale = (miniTileScales[sharerKey] ?? 1).clamped(to: Self.miniTileScaleRange)
-                let size = CGSize(width: miniSize.width * scale,
-                                  height: miniSize.height * scale)
-                let origin: CGPoint
-                if let rest = miniTileRestOrigins[sharerKey] {
-                    origin = clampedMiniOrigin(rest, size: size,
-                                               bounds: view.bounds,
-                                               safeTop: view.safeAreaInsets.top,
-                                               safeBottom: view.safeAreaInsets.bottom)
-                } else {
-                    origin = cornerFrame(corner: sharerMiniCorner,
-                                         size: size,
-                                         bounds: view.bounds,
-                                         safeTop: view.safeAreaInsets.top,
-                                         safeBottom: view.safeAreaInsets.bottom,
-                                         bottomReserve: 120).origin
+            if !landscapeLayout {
+                // Run 14.12.: Hochkant KEINE Mini-Behandlung - die Kachel
+                // bleibt normale Strip-Kachel (layoutFocus hat den Frame
+                // bereits im tileLayoutBounds-Space gesetzt). Zurueck in den
+                // Kachel-Container: falls sie zuvor als Mini im Chrome hing
+                // (Landscape-Phase), wuerde sie im portraitFolded sonst im
+                // Control-Streifen haengen. Sie als große Mini-Kachel ueber
+                // den Share zu legen war das gemeldete Duplikat (NEBEN der
+                // Strip-Kachel desselben Teilnehmers).
+                if sharerTile.container.superview !== tilesContentView {
+                    tilesContentView.addSubview(sharerTile.container)
                 }
-                sharerTile.container.frame = CGRect(origin: origin, size: size)
+            } else {
+                sharerTile.container.isHidden = false
+                sharerTile.container.layer.cornerRadius = 10
+                // Run 23.11.: Idempotent umhängen (Ziel-Host je Modus).
+                if sharerTile.container.superview !== miniHost {
+                    miniHost.addSubview(sharerTile.container)
+                }
+                miniHost.bringSubviewToFront(sharerTile.container)
+                // Run 13.11.: Aktiven Drag respektieren - solange die Kachel
+                // gezogen wird (Eintrag in miniPanOrigins), darf kein Layout-
+                // Pass den Frame aus der gemerkten Ecke überschreiben (das
+                // brach früher mitten im Ziehen die Position).
+                if miniPanOrigins[sharerKey] == nil {
+                    // Run 04.12.: Persistierte Drag-Position UND Pinch-Scale
+                    // anwenden statt zur Default-Ecke zurückzuwerfen (ursache
+                    // des "kann nicht verschieben"-Feedbacks: jeder Layout-
+                    // Pass setzte den Frame neu aus sharerMiniCorner). Der
+                    // gemerkte Origin wird an die aktuellen Bounds geclampt,
+                    // damit eine Rotation die Kachel nicht aus dem Screen
+                    // schiebt.
+                    let scale = (miniTileScales[sharerKey] ?? 1).clamped(to: Self.miniTileScaleRange)
+                    let size = CGSize(width: miniSize.width * scale,
+                                      height: miniSize.height * scale)
+                    let origin: CGPoint
+                    if let rest = miniTileRestOrigins[sharerKey] {
+                        origin = clampedMiniOrigin(rest, size: size,
+                                                   bounds: miniBounds,
+                                                   safeTop: miniSafeTop,
+                                                   safeBottom: miniSafeBottom)
+                    } else {
+                        // Run 14.12.: bottomReserve im Falz 0 - der Controls-
+                        // Streifen liegt in chromeContentView, nicht im
+                        // Mini-Host (tileLayoutSafeBottom deckt den Rest ab).
+                        origin = cornerFrame(corner: sharerMiniCorner,
+                                             size: size,
+                                             bounds: miniBounds,
+                                             safeTop: miniSafeTop,
+                                             safeBottom: miniSafeBottom,
+                                             bottomReserve: isFoldedLayoutActive ? 0 : 120).origin
+                    }
+                    sharerTile.container.frame = CGRect(origin: origin, size: size)
+                }
+                attachMiniGestures(to: sharerTile.container, key: sharerKey)
             }
-            attachMiniGestures(to: sharerTile.container, key: sharerKey)
         }
         // Run 21.11. (Diagnose): Ein Log pro Aufruf - aber nur, wenn sich
         // etwas veraendert hat (Dedupe), sonst flutet jeder Layout-Pass
         // das CallDebugLog mit identischen Zeilen.
-        let localShown = shouldShowLocalView && !isFoldedPortrait
-        let signature = "sharerKey=\(sharerKey) sharerFrame=\(tiles[sharerKey]?.container.frame ?? .zero) " +
+        // Run 14.12.: Eigenansicht nur im FLACHEN Modus als Mini-Kachel.
+        // Im Falz verwalten die Posen-Callbacks die Eigenansicht
+        // (portraitFolded => Control-Haelfte via onSelfViewToChrome,
+        // bookFolded => Video-Seite via onSelfViewToTiles) - der Mini-Pfad
+        // haengte sie bisher im bookFolded WIDERSPRUECHLICH nach
+        // chromeContentView um (Kachel "wanderte" in den Control-Streifen).
+        let localShown = shouldShowLocalView && !isFoldedLayoutActive
+        let miniActive = tileLayoutBounds.width > tileLayoutBounds.height
+        let signature = "sharerKey=\(sharerKey) mini=\(miniActive ? "on" : "off (hochkant)") " +
+            "sharerFrame=\(tiles[sharerKey]?.container.frame ?? .zero) " +
             "localFrame=\(localShown ? localContainer.frame : .zero) " +
             "dragActive=\(miniPanOrigins[sharerKey] != nil)"
         if signature != lastMiniLayoutSignature {
             lastMiniLayoutSignature = signature
             CallDebugLog.log("CallVC", "screen share minis: \(signature)")
         }
-        // Eigenansicht als zweite Mini-Kachel (nicht im gefalteten
-        // Hochformat - dort lebt sie in der Control-Hälfte).
-        if shouldShowLocalView && !isFoldedPortrait {
+        // Eigenansicht als zweite Mini-Kachel (nur flach; im gefalteten
+        // Hochformat lebt sie in der Control-Hälfte, im Buch-Modus auf der
+        // Video-Seite).
+        if shouldShowLocalView && !isFoldedLayoutActive {
             localContainer.isHidden = false
             // Run 23.11.: Auch die Eigenansicht während des Screenshares in
             // chromeContentView hängen (nach der Sharer-Kachel => liegt
