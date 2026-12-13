@@ -181,6 +181,15 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
     private var isPerformingPoseLayout = false
 
     private func place(_ subview: UIView, in parent: UIView) {
+        // Run 14.12. (Crash-Fix, Build 202612131613): Hierarchie-Zyklen sind
+        // unrepairable - parent darf weder die subview selbst sein noch IN ihr
+        // liegen (sonst Abort im addSubview). In dem Fall kontrolliert
+        // abbrechen statt UIKit-Assertion.
+        guard subview !== parent, !parent.isDescendant(of: subview) else {
+            CallDebugLog.log("Fold", "place() verweigert (Zyklus): "
+                                 + String(describing: type(of: subview)))
+            return
+        }
         // Run 13.12. (Crash-Fix defensiv, Build 202612131300, Crash-Report
         // SIGABRT place() im Layout-Pass): VOR dem Re-Parenting verwaiste
         // Constraints deaktivieren - Constraints, die subview mit seiner
@@ -202,6 +211,11 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
             }
         }
         if subview.superview !== parent {
+            // Run 14.12.: Explizites Entfernen vor dem Umhaengen -
+            // haengt die View aus der alten Hierarchie aus, BEVOR sie in
+            // die neue eingehaengt wird (eindeutige Reihenfolge: Constraints
+            // weg -> Superview weg -> dran).
+            subview.removeFromSuperview()
             parent.addSubview(subview)
         }
         // Run 13.12. (Fix "bookFolded: ZERO-Frames", Build 202612051402,

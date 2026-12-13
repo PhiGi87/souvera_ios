@@ -891,7 +891,14 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         // Bounds, Falz-Region und Orientierung ALLE ERST IM DISPATCH-
         // ZEITPUNKT erneut - es wird kein Zwischenwert aus dem Layout-Pass
         // durchgereicht.
-        if !pendingFoldState {
+        // Run 14.12. (Crash-Fix, Build 202612131613): waehrend eine
+        // Posen-Anwendung laeuft (isApplyingFoldState), wird NICHT erneut
+        // geplant - der Attach der Chat-View im Posen-Layout kann einen
+        // synchronen Layout-Durchlauf ausloesen, der hier wieder ankommen
+        // wuerde (doppelte apply/place-Kette im Crash-Report, SIGABRT im
+        // aktiven Layout-Pass). Der laufende Durchlauf bewertet den
+        // Zustand ohnehin selbst; danach greift das normale Scheduling.
+        if !pendingFoldState, !isApplyingFoldState {
             pendingFoldState = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -1012,9 +1019,75 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     /// Anordnung um. Run 27.10.: CallFoldedArrangementController verwaltet
     /// die Posen selbst mit expliziten Frames (dokumentierte Abweichung,
     /// Begruendung im Controller-Kopf).
+    /// Run 14.12. (Crash-Fix, Build 202612131613): Re-Entrancy-Sperre. Der
+    /// Attach/Re-Parent einer View im Posen-Layout (v. a. die SwiftUI-Chat-
+    /// View) kann einen synchronen Layout-Durchlauf ausloesen, der ueber
+    /// viewDidLayoutSubviews wieder hier her fuehrt - im Crash-Report lief
+    /// die komplette apply/place-Kette verschachtelt IN SICH (SIGABRT in
+    /// place() im aktiven Layout-Pass). Eine verschachtelte Anwendung ist
+    /// damit ausgeschlossen.
+    private var isApplyingFoldState = false
+    /// Run 14.12.: Posen-Kandidat + Bestaetigungs-Streak. Eine NEUE Pose
+    /// wird erst angewendet, wenn sie 2x hintereinander erkannt wurde -
+    /// die Rotation flapperte zwischen Posen (flat/portraitFolded/
+    /// bookFolded in Folgepaessen) und jede Aenderung lief ueber
+    /// apply/layoutForCurrentPose/place mit Re-Parenting. Dieselbe Pose wie
+    /// die aktuell angewendete laeuft sofort durch (die Geometrie-Merker im
+    /// Controller entscheiden ueber den No-op).
+    private var poseCandidate: FoldedCallPose?
+    private var poseCandidateStreak = 0
+    /// Run 14.12.: Bestaetigungs-Durchlauf fuer den Posen-Streak planen
+    /// (dedupliziert) - ohne ihn wuerde nach der ersten Erkennung kein
+    /// weiterer Layout-Pass garantiert folgen (z. B. ruhiges Ankicken ohne
+    /// Geometrie-Aenderung) und die Pose wuerde nie angewendet.
+    private var pendingPoseConfirmation = false
+    private func schedulePoseConfirmation() {
+        // Bewusst OHNE isApplyingFoldState-Guard: diese Methode wird IM
+        // gelockten applyFoldedStateIfNeeded gerufen; der async-Block laeuft
+        // erst im naechsten Runloop, wenn die Sperre wieder offen ist.
+        guard !pendingPoseConfirmation else { return }
+        pendingPoseConfirmation = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingPoseConfirmation = false
+            self.applyFoldedStateIfNeeded()
+        }
+    }
+
     private func applyFoldedStateIfNeeded() {
+        guard !isApplyingFoldState else { return }
+        isApplyingFoldState = true
+        defer { isApplyingFoldState = false }
         let pose = detectFoldedPose()
         guard pose != nil || isFoldedLayoutActive else { return }
+
+        // Run 14.12. (Crash-Fix): Posen-WECHSEL erst nach 2x gleicher
+        // Erkennung anwenden (Flicker-Daempfung, s. poseCandidate). Die
+        // Bestaetigung kommt ueber schedulePoseConfirmation (naechster
+        // Main-Runloop) oder den naechsten Layout-Pass.
+        if #available(iOS 27.1, *) {
+            let appliedPose = (foldedArrangement as? CallFoldedArranging)?.currentPose
+            if let pose, pose != appliedPose {
+                if poseCandidate != pose {
+                    poseCandidate = pose
+                    poseCandidateStreak = 1
+                    schedulePoseConfirmation()
+                    return
+                }
+                poseCandidateStreak += 1
+                if poseCandidateStreak < 2 {
+                    schedulePoseConfirmation()
+                    return
+                }
+            } else {
+                poseCandidate = nil
+                poseCandidateStreak = 0
+            }
+        } else {
+            poseCandidate = nil
+            poseCandidateStreak = 0
+        }
+
 
         if let pose, foldedArrangement == nil, #available(iOS 27.1, *) {
             guard let chatViewModel else { return }
@@ -1029,10 +1102,28 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             // zusaetzliche Layout-Quellen).
             addChild(chatHost)
             chatHostController = chatHost
+            // Run 14.12. (Crash-Fix, Build 202612131613): Die SwiftUI-Hosting-
+            // View wird NUR EINMAL in einen plain UIKit-Wrapper gehaengt und
+            // danach NIE wieder umgehaengt. Das Posen-Layout bewegt
+            // ausschliesslich den Wrapper. Vorher wurde die Hosting-View bei
+            // jedem Posen-Wechsel re-parented - ihr Attach loeste einen
+            // synchronen SwiftUI-Layout-Durchlauf aus, der ueber
+            // viewDidLayoutSubviews in die Posen-Verwaltung re-entrierte
+            // (doppelte place()-Kette im Crash-Report) und im aktiven
+            // Layout-Pass abortete (SIGABRT).
+            let chatWrapper = UIView()
+            chatHost.view.translatesAutoresizingMaskIntoConstraints = false
+            chatWrapper.addSubview(chatHost.view)
+            NSLayoutConstraint.activate([
+                chatHost.view.topAnchor.constraint(equalTo: chatWrapper.topAnchor),
+                chatHost.view.bottomAnchor.constraint(equalTo: chatWrapper.bottomAnchor),
+                chatHost.view.leadingAnchor.constraint(equalTo: chatWrapper.leadingAnchor),
+                chatHost.view.trailingAnchor.constraint(equalTo: chatWrapper.trailingAnchor)
+            ])
             let arrangement = CallFoldedArrangementController(
                 tilesContentView: tilesContentView,
                 chromeContentView: chromeContentView,
-                chatContentView: chatHost.view,
+                chatContentView: chatWrapper,
                 onSelfViewToChrome: { [weak self] in
                     // Self-View-Kachel in die Control-Haelfte (Nutzer-Entscheidung).
                     // Run 04.12. (Feedback Build 202611251237): Reparenting
