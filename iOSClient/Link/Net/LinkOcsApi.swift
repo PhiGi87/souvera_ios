@@ -732,8 +732,43 @@ actor LinkOcsApi {
         let displayName: String?
         let actorType: String?
         let actorId: String?
+        /// Run 13.12. (Log evnuaabflo, "geparst=5 nachFilter=0"): Der echte
+        /// Response-Koerper traegt die Session-Bezuege als ARRAY
+        /// ("sessionIds": ["..."]) - das einzelne "sessionId"-Feld fehlt
+        /// bzw. ist nil. Deralte compactMap liess jeden Teilnehmer durch
+        /// das leere sessionId fallen, obwohl "inCall":3 im Body stand
+        /// (inCall war also korrekt dekodiert). Die Session-Id wird daher
+        /// aus sessionIds.first abgeleitet, falls "sessionId" fehlt.
         let sessionId: String?
+        /// Run 13.12.: Robust gegen Servervarianten - die Talk-API liefert
+        /// das Bitflag teils als Int, teils als String ("3"). Beides wird
+        /// akzeptiert; null/fehlt bleibt nil (Filter: != 0).
         let inCall: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case displayName, actorType, actorId, sessionId, sessionIds, inCall
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
+            actorType = try c.decodeIfPresent(String.self, forKey: .actorType)
+            actorId = try c.decodeIfPresent(String.self, forKey: .actorId)
+            // Session-Id: bevorzugt das Singular-Feld, sonst das
+            // sessionIds-Array (erste Session des Teilnehmers).
+            sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+                ?? c.decodeIfPresent([String].self, forKey: .sessionIds)?.first
+            // inCall: Int versuchen, bei Typ-Mismatch String -> Int
+            // ("inCall":"3"); fehlt/null => nil.
+            if let intValue = try? c.decodeIfPresent(Int.self, forKey: .inCall),
+               intValue != nil {
+                inCall = intValue
+            } else if let stringValue = try? c.decodeIfPresent(String.self, forKey: .inCall) {
+                inCall = stringValue.flatMap(Int.init)
+            } else {
+                inCall = nil
+            }
+        }
     }
 
     /// Teilnehmer im Call mit Session-Bezug (Run 11.09.): sessionId fuer
