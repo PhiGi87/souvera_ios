@@ -229,7 +229,7 @@ private final class ManualVideoCapturer: NSObject, AVCaptureVideoDataOutputSampl
         if connection.automaticallyAdjustsVideoMirroring {
             connection.automaticallyAdjustsVideoMirroring = false
         }
-        if connection.isVideoMirroredSupported, connection.isVideoMirrored {
+        if connection.isVideoMirroringSupported, connection.isVideoMirrored {
             connection.isVideoMirrored = false
         }
     }
