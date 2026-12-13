@@ -100,9 +100,35 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
         composite.backgroundColor = .black
     }
 
+    /// Run 13.12. (Crash-Fix, Build 202612131300): Pending-Merker des
+    /// verzoegerten Posen-Layouts (zugleich Dedup - maximal eine geplante
+    /// Ausfuehrung).
+    private var pendingPoseLayout = false
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        layoutForCurrentPose()
+        // Run 13.12. (Crash-Fix, Build 202612131300, Crash-Report SIGABRT
+        // place() im Layout-Pass): Auch dieser Pfad lief synchron
+        // viewDidLayoutSubviews -> layoutForCurrentPose -> place() - Re-
+        // Parenting und layoutIfNeeded mitten im aktiven Layout-Durchlauf
+        // (gleiche UIKit-Abort-Bedingung wie beim Owner). Das Posen-Layout
+        // laeuft daher ebenfalls erst im naechsten Main-Runloop; dort ist
+        // kein Layout-Pass aktiv. Stale Bounds sind ausgeschlossen:
+        // layoutForCurrentPose liest view.bounds und die Falz-Region ERST
+        // im Dispatch-Zeitpunkt. Der Merker-Skip (lastPoseName/lastBand/
+        // lastLayoutBounds) macht den verzoegerten Durchlauf bei
+        // unveraenderter Geometrie zum No-op; isPerformingPoseLayout
+        // bleibt das Re-Entrancy-Sicherheitsnetz (view.layoutIfNeeded()
+        // kann synchron viewDidLayoutSubviews ausloesen, das plant dann
+        // nur noch den naechsten verzoegerten Durchlauf).
+        if !pendingPoseLayout {
+            pendingPoseLayout = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingPoseLayout = false
+                self.layoutForCurrentPose()
+            }
+        }
     }
 
     /// Wendet die Platzierung fuer die Pose an. Run 13.12. (Churn-Fix,
@@ -115,6 +141,9 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
     /// gebunden; eine veraenderte Band-Geometrie bei gleicher Pose läuft
     /// ueber layoutForCurrentPose (dessen Merker die veraenderte Geometrie
     /// erzwingt), ohne die Eigenansicht umzuhaengen.
+    /// Run 13.12. (Crash-Fix, Build 202612131300): Aufgerufen wird apply
+    /// NUR NOCH aus dem verzoegerten Kontext (applyFoldedStateIfNeeded im
+    /// Main-Runloop-Dispatch) - nie mehr synchron aus dem Layout-Pass.
     func apply(pose: FoldedCallPose) {
         let band = divisionBand(vertical: pose == .bookFolded)
         if pose == currentPose, band == lastBand, view.bounds == lastLayoutBounds {
@@ -152,6 +181,26 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
     private var isPerformingPoseLayout = false
 
     private func place(_ subview: UIView, in parent: UIView) {
+        // Run 13.12. (Crash-Fix defensiv, Build 202612131300, Crash-Report
+        // SIGABRT place() im Layout-Pass): VOR dem Re-Parenting verwaiste
+        // Constraints deaktivieren - Constraints, die subview mit seiner
+        // ALTEN Superview verbinden (z. B. die Flat-Pins aus
+        // pinFlatCallContainers), wuerden beim Umhaengen in der Layout-
+        // Engine Constraint-Assertions ausloesen. NSLayoutConstraint-
+        // Semantik: Constraints liegen beim naechstgelegenen gemeinsamen
+        // Vorfahren - Querverweise subview->AlteSuperview in deren
+        // .constraints, die inverse Richtung in subview.constraints. Beide
+        // Seiten werden deaktiviert (isActive = false entfernt die
+        // installierte Constraint zuverlaessig).
+        if let oldSuperview = subview.superview, oldSuperview !== parent {
+            for constraint in subview.constraints + oldSuperview.constraints
+            where (constraint.firstItem as? UIView === subview
+                   && constraint.secondItem as? UIView === oldSuperview)
+                || (constraint.firstItem as? UIView === oldSuperview
+                    && constraint.secondItem as? UIView === subview) {
+                constraint.isActive = false
+            }
+        }
         if subview.superview !== parent {
             parent.addSubview(subview)
         }
@@ -279,6 +328,15 @@ final class CallFoldedArrangementController: UIViewController, CallFoldedArrangi
         // Root ist nach reinen Frame-Zuweisungen ggf. "clean" und wuerde
         // den Subbaum nicht verbindlich durchrechnen; die Hosts selbst
         // erzwingen ihre Layout-Subtraeve (Kachel-Host, Controls, Chat).
+        // Run 13.12. (Crash-Bezug, Crash-Report 202612131300 SIGABRT
+        // place() im Layout-Pass): Das layoutIfNeeded bleibt legitim,
+        // weil KEIN Pfad mehr von viewDidLayoutSubviews synchron hierher
+        // laeuft - beide Einstiege (Owner: applyFoldedStateIfNeeded,
+        // Controller: viewDidLayoutSubviews) planen den Durchlauf auf den
+        // naechsten Main-Runloop, wo kein aktiver Layout-Pass mutiert
+        // wird. Der isPerformingPoseLayout-Guard oben fangt die einzige
+        // verbleibende Re-Entrancy-Quelle ab (layoutIfNeeded -> sync
+        // viewDidLayoutSubviews -> geplanter, nicht synchroner Durchlauf).
         composite.layoutIfNeeded()
         tilesContentView.layoutIfNeeded()
         chromeContentView.layoutIfNeeded()

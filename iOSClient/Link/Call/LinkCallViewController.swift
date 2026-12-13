@@ -866,9 +866,39 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         }
     }
 
+    /// Run 13.12. (Crash-Fix, Build 202612131300): Pending-Merker der
+    /// verzoegerten Fold-Zustands-Anwendung. `true` heisst: im naechsten
+    /// Main-Runloop laeuft `applyFoldedStateIfNeeded()` - der gleiche
+    /// Merker dient als Dedup (maximal EINE geplante Ausfuehrung, mehrere
+    /// Layout-Paesse in Folge addieren sich nicht).
+    private var pendingFoldState = false
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        applyFoldedStateIfNeeded()
+        // Run 13.12. (Crash-Fix, Build 202612131300, Crash-Report SIGABRT
+        // Thread 0): Der Crash-Stack lief
+        //   viewDidLayoutSubviews -> applyFoldedStateIfNeeded -> apply(pose:)
+        //   -> layoutForCurrentPose -> place()
+        // - also Re-Parenting, translates-Umschaltung und layoutIfNeeded
+        // MITTEN im aktiven Layout-Durchlauf. Das ist eine bekannte UIKit-
+        // Abort-Bedingung (Layout-Engine-Mutation innerhalb eines Layout-
+        // Passes) und traf besonders beim wiederholten Drehen (jeder Pass
+        // triggerte). Die Anwendung des Fold-Zustands laeuft daher NUR
+        // NOCH AUF DEN NAECHSTEN MAIN-RUNLOOP verschoben: dort ist kein
+        // Layout-Pass aktiv und die Mutationen sind frei.
+        // Stale Bounds sind ausgeschlossen: applyFoldedStateIfNeeded,
+        // detectFoldedPose, apply(pose:) und layoutForCurrentPose lesen
+        // Bounds, Falz-Region und Orientierung ALLE ERST IM DISPATCH-
+        // ZEITPUNKT erneut - es wird kein Zwischenwert aus dem Layout-Pass
+        // durchgereicht.
+        if !pendingFoldState {
+            pendingFoldState = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingFoldState = false
+                self.applyFoldedStateIfNeeded()
+            }
+        }
         if !isFoldedLayoutActive {
             // Run 04.12. (Log etjqaabe7n): Flat-Modus - Rotation im flachen
             // Call. Die Constraint-Pins aus pinFlatCallContainers() sind
