@@ -467,6 +467,19 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     /// Container fuer Info-Zeile + Control-Leiste (+ Self im geknickten
     /// Hochformat).
     private let chromeContentView = UIView()
+    // Run 14.12. (Feedback Build 202612132023, Log evs2aabfmy): Bei >2
+    // Teilnehmern waren die Raster-Kacheln zu groß. Das Raster erlaubt
+    // jetzt max. 3 Spalten und beliebig viele Zeilen; uebersteigt der
+    // Rasterblock die verfuegbare Hoehe, wird er SCROLLBAR. Die Kachel-
+    // Container leben im Raster-Modus in einem UIScrollView (lazy, liegt
+    // in tilesContentView); Fokus-/Screenshare-Pfade haengen die Container
+    // wieder direkt in tilesContentView zurueck (detachRasterScroll).
+    private var tilesScrollView: UIScrollView?
+    private var tilesScrollContentView: UIView?
+    /// Run 14.12. (Churn-Schutz): Signatur des letzten Raster-Layouts -
+    /// identische Eingaben (Groesse, Safe-Areas, Kachelanzahl) fuehren zu
+    /// KEINEM erneuten Durchlauf (Crash-Geschichte: Layout-/Log-Churn).
+    private var lastRasterLayoutSignature: String?
     private var foldedArrangement: UIViewController?
     private var chatHostController: UIHostingController<LinkChatView>?
     private var isFoldedLayoutActive = false
@@ -827,10 +840,11 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     }
 
     @objc private func localViewPanned(_ gesture: UIPanGestureRecognizer) {
-        // Nur im Floating-Modus (1:1/Fokus) verschiebbar; im Raster bleibt
-        // die Eigenansicht als feste Kachel. Im Screenshare ziehen geht
-        // IMMER (Run 05.11.) - dort ist sie Mini-Kachel über dem Share.
-        guard layoutMode != .raster || tiles.count <= 1 || isScreenshareActive else { return }
+        // Run 14.12.: Die Eigenansicht ist jetzt in ALLEN Layouts ein
+        // Floating-Overlay (Raster: kein Scroll-Inhalt mehr) - ziehen ist
+        // daher ueberall erlaubt AUSSER im geknickten Hochformat, dort
+        // positioniert sie handleFoldedPoseLayout in der Control-Haelfte.
+        guard !isFoldedPortrait else { return }
         switch gesture.state {
         case .began:
             // Run 13.11.: Flag setzen, damit layoutTiles/layoutScreenShareMinis
@@ -1446,6 +1460,11 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         // Screen-Share bleibt immer groß/vorn (Inhalte lesbar).
         if let screenKey = tiles.keys.sorted().first(where: { tiles[$0]?.roomType == "screen" }),
            let screenTile = tiles[screenKey] {
+            // Run 14.12.: Screenshare-Pfad laeuft NICHT im Raster-Scroll -
+            // die Kachel-Container kehren in tilesContentView zurueck und
+            // der ScrollView wird stillgelegt (sonst wuerde die transparente
+            // ScrollView ueber dem Share Touches fuer Zoom/Pan abfangen).
+            detachRasterScroll()
             // Run 05.11.: Der Share bleibt groß/vorn. NUR die Kamera-Kachel
             // des Teilenden erscheint zusätzlich als ziehbare Mini-Kachel -
             // alle übrigen Kacheln sind im Screenshare ausgeblendet.
@@ -1505,8 +1524,77 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         if layoutMode == .raster {
             layoutRaster()
         } else {
+            // Run 14.12.: Fokus-Modus setzt Vollflaechen-Frames im
+            // tilesContentView-Space - Scroll-Infrastruktur stilllegen.
+            detachRasterScroll()
             layoutFocus()
         }
+    }
+
+    // MARK: - Scrollbares Kachel-Raster (Run 14.12., Feedback Build
+    // 202612132023, Log evs2aabfmy)
+
+    /// Lazy Scroll-Infrastruktur fuer das Kachel-Raster: ein UIScrollView
+    /// fuellt tilesContentView aus (Frame + Autoresizing, KEINE Constraints
+    /// - frames-basiert wie der Rest des Kachel-Layouts, kein Konflikt mit
+    /// dem Posen-Layout des Falz-Controllers), im Inneren liegt ein plain
+    /// ContentView als Host der Raster-Kacheln. Apple-Referenz:
+    /// UIScrollView ("Displaying scrollable content").
+    private func ensureRasterScrollViews() -> (scroll: UIScrollView, content: UIView)? {
+        if let scroll = tilesScrollView, let content = tilesScrollContentView {
+            scroll.frame = tilesContentView.bounds
+            return (scroll, content)
+        }
+        guard tilesContentView.bounds.width > 0, tilesContentView.bounds.height > 0 else { return nil }
+        let scroll = UIScrollView()
+        scroll.frame = tilesContentView.bounds
+        scroll.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        scroll.backgroundColor = .clear
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.alwaysBounceVertical = false
+        scroll.translatesAutoresizingMaskIntoConstraints = true
+        let content = UIView()
+        content.translatesAutoresizingMaskIntoConstraints = true
+        scroll.addSubview(content)
+        tilesContentView.addSubview(scroll)
+        tilesScrollView = scroll
+        tilesScrollContentView = content
+        // Die Eigenansicht bleibt Overlay (kein Scroll-Inhalt) und MUSS
+        // ueber dem ScrollView liegen, sonst faengt der Scroll ihre
+        // Pan-/Tap-Gesten ab.
+        if localContainer.superview === tilesContentView {
+            tilesContentView.bringSubviewToFront(localContainer)
+        }
+        CallDebugLog.log("CallVC", "raster scroll infrastructure attached bounds=\(tilesContentView.bounds)")
+        return (scroll, content)
+    }
+
+    /// Haengt eine Raster-Kachel idempotent in den Scroll-Content (der
+    /// eigentliche Host im Raster-Modus).
+    private func hostTileInRasterScroll(_ container: UIView) {
+        guard let hosts = ensureRasterScrollViews() else { return }
+        hosts.scroll.isHidden = false
+        if container.superview !== hosts.content {
+            hosts.content.addSubview(container)
+        }
+    }
+
+    /// Rueckweg aus dem Raster (Fokus/Screenshare): alle Kachel-Container
+    /// aus dem Scroll-Content zurueck in tilesContentView haengen (dort
+    /// setzen layoutFocus/layoutScreenShareMinis ihre Vollflaechen-Frames)
+    /// und den ScrollView stilllegen - er ist transparent, wuerde aber mit
+    /// aktivem Inhalt ueber Fokus-/Share-Kacheln liegen und Touches
+    /// abfangen. Deaktiviert auch die Raster-Signatur, damit der naechste
+    /// Raster-Durchlauf verbindlich neu anlegt.
+    private func detachRasterScroll() {
+        guard let scroll = tilesScrollView, let content = tilesScrollContentView else { return }
+        for container in content.subviews {
+            tilesContentView.addSubview(container)
+        }
+        scroll.isHidden = true
+        scroll.isScrollEnabled = false
+        scroll.contentSize = tilesContentView.bounds.size
+        lastRasterLayoutSignature = nil
     }
 
     // MARK: - Mini-Kacheln im Screenshare (Run 05.11.)
@@ -2080,34 +2168,66 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         let safeTop = tileLayoutSafeTop
         let safeBottom = tileLayoutSafeBottom
 
+        // Run 14.12.: Die Eigenansicht ist KEINE Raster-Kachel mehr - sie
+        // bleibt Overlay in tilesContentView (Platzierung via
+        // layoutLocalFloating). Zur Kachelanzahl zaehhlen Remote-Kacheln
+        // UND Audio-Platzhalter.
         let remoteKeys = tiles.keys.sorted()
-        let totalTiles = remoteKeys.count + (shouldShowLocalView && !isFoldedPortrait ? 1 : 0)
+        let totalTiles = remoteKeys.count + audioOnlyParticipants.count
 
-        let columns: Int
-        if totalTiles <= 1 { columns = 1 }
-        else if totalTiles <= 4 { columns = 2 }
-        else { columns = 3 }
+        // Run 14.12. (Churn-Schutz): identische Layout-Eingaben -> kein
+        // erneuter Durchlauf (Crash-Geschichte: Layout-/Log-Churn durch
+        // sich selbst fuetternde Layout-Ketten).
+        let signature = "raster w=\(width) h=\(height) st=\(safeTop) sb=\(safeBottom) n=\(totalTiles)"
+        if signature == lastRasterLayoutSignature { return }
+
+        guard totalTiles > 0 else {
+            // Run 14.12.: Keine Kacheln mehr (alle Remote-Videos entfernt) -
+            // Scroll-Infrastruktur stilllegen, sonst blieben Ghost-Kacheln
+            // im Scroll-Content sichtbar.
+            detachRasterScroll()
+            clearPlaceholderTiles()
+            lastRasterLayoutSignature = signature
+            return
+        }
+
+        // Run 14.12. (Feedback Build 202612132023): MAX. 3 Kacheln pro
+        // Zeile - 1 Kachel -> 1 Spalte, 2 -> 2, ab 3 -> 3 Spalten. Mehrere
+        // Zeilen sind erlaubt; uebersteigt der Rasterblock die Hoehe, wird
+        // gescrollt (statt alles schrumpfen zu lassen - die Kacheln blieben
+        // sonst riesig bzw. wurden mikroskopisch klein).
+        let columns = min(3, max(1, totalTiles))
+        let rows = max(1, Int(ceil(Double(totalTiles) / Double(columns))))
 
         let gap: CGFloat = 8
         let margin: CGFloat = 8
         let availableWidth = width - margin * 2 - gap * CGFloat(columns - 1)
-        let baseTileWidth = availableWidth / CGFloat(columns)
-        let baseTileHeight = baseTileWidth * 1.4
-        // Run 27.10. (Fix "Video faengt zu tief an / wird abgeschnitten"):
-        // Das Raster wird in den Container EINGEPASST - feste Hochformat-
-        // Kacheln liefen in den breiten gefalteten Haelften unten raus.
-        // Regel: alle Kacheln (jede Ansicht, jede Teilnehmerzahl) bleiben
-        // komplett sichtbar, der Block wird zentriert.
-        let rows = max(1, Int(ceil(Double(totalTiles) / Double(columns))))
+        let tileWidth = availableWidth / CGFloat(columns)
+        // Kachel-Hoehe: 16:9-Proportion, geklemmt an die je Zeile
+        // verfuegbare Hoehe - Kacheln werden dadurch nie riesig, auch bei
+        // wenigen Teilnehmern in breiten (Falz-)Flaechen.
         let availableHeight = height - safeTop - safeBottom - margin * 2
-        let baseBlockHeight = baseTileHeight * CGFloat(rows) + gap * CGFloat(max(rows - 1, 0))
-        let scale = availableHeight > 0 ? min(1, availableHeight / baseBlockHeight) : 1
-        let tileWidth = baseTileWidth * scale
-        let tileHeight = baseTileHeight * scale
-        let blockWidth = tileWidth * CGFloat(columns) + gap * CGFloat(max(columns - 1, 0))
+        let perRowHeight = max(0, (availableHeight - gap * CGFloat(rows - 1)) / CGFloat(rows))
+        let tileHeight = max(60, min(perRowHeight, tileWidth * 0.75))
+
+        // Scroll: Content-Hoehe = Block + Ränder + Safe-Areas. Nur wenn
+        // der Block die verfuegbare Hoehe uebersteigt, wird gescrollt.
         let blockHeight = tileHeight * CGFloat(rows) + gap * CGFloat(max(rows - 1, 0))
-        let originX = max(margin, (width - blockWidth) / 2)
-        let originY = safeTop + margin + max(0, (availableHeight - blockHeight) / 2)
+        let contentHeight = safeTop + margin + blockHeight + margin + safeBottom
+        let scrollEnabled = contentHeight > height + 0.5
+
+        guard let hosts = ensureRasterScrollViews() else { return }
+        // Signatur erst nach gesicherter Infrastruktur merken - schlaegt
+        // ensureRasterScrollViews fehl (Bounds .zero), darf der naechste
+        // Durchlauf nicht uebersprungen werden.
+        lastRasterLayoutSignature = signature
+        hosts.scroll.isHidden = false
+        hosts.scroll.isScrollEnabled = scrollEnabled
+        hosts.scroll.contentSize = CGSize(width: width, height: max(height, contentHeight))
+        hosts.content.frame = CGRect(x: 0, y: 0, width: width, height: max(height, contentHeight))
+
+        let originX = margin
+        let originY = safeTop + margin
 
         clearPlaceholderTiles()
 
@@ -2120,6 +2240,7 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             container.layer.borderWidth = 1.5
             container.layer.borderColor = UIColor.white.withAlphaComponent(0.6).cgColor
             container.frame = CGRect(x: x, y: y, width: tileWidth, height: tileHeight)
+            hostTileInRasterScroll(container)
             index += 1
             if index % columns == 0 {
                 x = originX
@@ -2137,16 +2258,23 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         // Video-Track): Initiale + Name, Mic-Icon (Run-Entscheid 11.09.).
         for participant in audioOnlyParticipants {
             let placeholder = makePlaceholderTile(participant: participant)
-            // Run 27.10.: In den TILE-Container statt in die Call-View -
-            // im gefalteten Zustand lag die Call-View UNTER dem (opaquen)
-            // Falz-Controller und die Platzhalter waren unsichtbar.
-            tilesContentView.insertSubview(placeholder, at: 0)
+            // Run 14.12.: Auch die Platzhalter leben im Scroll-Content
+            // (Raster-Host), nicht mehr direkt in tilesContentView.
             placeholderTiles.append(placeholder)
             place(placeholder)
         }
+        // Run 14.12.: Eigenansicht als Floating-Overlay UEBER dem Scroll
+        // (bleibt beim Scrollen an ihrer Ecke, wie im Fokus-Modus).
         if shouldShowLocalView && !isFoldedPortrait {
-            place(localContainer)
+            layoutLocalFloating()
         }
+        // Run 14.12.: Diagnose-Log nur bei Änderung (Churn-Schutz) - zeigt
+        // den Layout-Raum und das Scroll-Verhalten (Falz-Beweis: bounds
+        // muss der Composite-Video-Flaeche entsprechen, nicht der vollen
+        // View-Breite).
+        CallDebugLog.log("CallVC", "raster-layout cols=\(columns) rows=\(rows) tiles=\(totalTiles) "
+            + "bounds=\(width)x\(height) safeTop=\(safeTop) safeBottom=\(safeBottom) "
+            + "tile=\(tileWidth)x\(tileHeight) scroll=\(scrollEnabled)")
     }
 
     /// Fokus/Speaker: große Fokus-Kachel + kleine Kacheln unten.
