@@ -1254,6 +1254,9 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             // pinnen - Constraints ueberleben jede weitere Rotation, ohne
             // dass ein Frame-Code nachziehen muss.
             pinFlatCallContainers()
+            // Run 14.12.: Button-Bar zurueck auf den flachen Abstand
+            // (12 pt ueber dem unteren Rand).
+            applyControlBarSpacing(folded: false)
             // Self-View zurueck in die Video-Seite.
             if localContainer.superview !== tilesContentView {
                 localContainer.removeFromSuperview()
@@ -1335,6 +1338,8 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     /// aufgerufen - die Container-Frames sind final, alle Bounds frisch.
     private func handleFoldedPoseLayout() {
         guard isFoldedLayoutActive else { return }
+        // Run 14.12.: Button-Bar knapp in der Control-Flaeche (8 pt).
+        applyControlBarSpacing(folded: true)
         let posePortrait = isFoldedPortrait
         // Run 05.12./13.12.: boundsChanged/poseChanged steuern die
         // Reparatur und die Overlay-Auffrischung - beides nur bei echter
@@ -2412,19 +2417,45 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     }
 
     private func setupControls() {
+        // Run 14.12. (Feedback Build 202612132023, Screenshot 2): Die
+        // halbtransparenten Einzel-Buttons waren ueber hellem Screenshare-
+        // Content kaum erkennbar. Ersetzt durch eine kompakte, OPAKE
+        // schwebende Button-Bar knapp ueber dem unteren Rand (minimale
+        // Distanz). Die bestehenden Buttons (Icons, Actions, State-Setter
+        // in toggleMute/toggleVideo/toggleSpeaker) werden unveraendert in
+        // den Stack der Bar uebernommen - keine Doppel-Buttons.
         let stack = UIStackView()
         stack.axis = .horizontal
         stack.distribution = .equalSpacing
         stack.spacing = 16
         stack.translatesAutoresizingMaskIntoConstraints = false
-        chromeContentView.addSubview(stack)
+
+        let bar = UIView()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        // Opaquer dunkler Grund (alpha 0.92) - der Inhalt hinter der Bar
+        // (heller Screenshare) bleibt ohne Einfluss auf die Erkennbarkeit.
+        bar.backgroundColor = UIColor(white: 0.08, alpha: 0.92)
+        bar.layer.cornerRadius = 28
+        bar.layer.shadowColor = UIColor.black.cgColor
+        bar.layer.shadowOpacity = 0.35
+        bar.layer.shadowRadius = 8
+        bar.layer.shadowOffset = CGSize(width: 0, height: 3)
+        bar.addSubview(stack)
+        chromeContentView.addSubview(bar)
+        controlBar = bar
+        // Run 14.12.: Abstand je Pose - flach 12 pt ueber dem unteren Rand,
+        // im Falz 8 pt innerhalb der Control-Flaeche (Konstante wird in
+        // handleFoldedStatePfad/Teardown gesetzt, NICHT im Layout-Pass).
+        controlBarBottomConstraint = bar.bottomAnchor.constraint(
+            equalTo: chromeContentView.safeAreaLayoutGuide.bottomAnchor, constant: -12)
         NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: chromeContentView.centerXAnchor),
-            // Run 26.10.: Am CHROME verankert, nicht an view.safeAreaLayout-
-            // Guide - im geknickten Modus wird chromeContentView in den
-            // Arrangement-Controller umgehaengt; ein Constraint zur View des
-            // Call-VCs wuerde verwaisen (Controls falsch positioniert).
-            stack.bottomAnchor.constraint(equalTo: chromeContentView.safeAreaLayoutGuide.bottomAnchor, constant: -32)
+            stack.topAnchor.constraint(equalTo: bar.topAnchor, constant: 8),
+            stack.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -8),
+            stack.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -10),
+            // Bar-Breite intrinsisch (5 Buttons je 56 pt + Spacing), zentriert.
+            bar.centerXAnchor.constraint(equalTo: chromeContentView.centerXAnchor),
+            controlBarBottomConstraint!
         ])
 
         muteButton = controlButton(systemName: "mic.fill", action: #selector(toggleMute))
@@ -2470,6 +2501,21 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     private var speakerButton: UIButton?
     private var switchCameraButton: UIButton?
     private var hangupButton: UIButton?
+    // Run 14.12.: Opaque schwebende Button-Bar (s. setupControls) + der
+    // Bottom-Abstand-Constraint, dessen Konstante je Pose umgeschaltet
+    // wird (flach 12 pt / Falz 8 pt) - ohne Layout-Pass-Mutation, nur in
+    // den Posen-/Teardown-Pfaeden.
+    private var controlBar: UIView?
+    private var controlBarBottomConstraint: NSLayoutConstraint?
+
+    /// Run 14.12.: Bar-Abstand an die Pose anpassen (Dedupe: nur bei
+    /// echter Aenderung, setConstant wuerde sonst jeden Durchlauf dirty
+    /// machen - Crash-Geschichte Layout-Churn).
+    private func applyControlBarSpacing(folded: Bool) {
+        let target: CGFloat = folded ? -8 : -12
+        guard let constraint = controlBarBottomConstraint, constraint.constant != target else { return }
+        constraint.constant = target
+    }
 
     private func controlButton(systemName: String, tint: UIColor = .white, action: Selector) -> UIButton {
         let button = UIButton(type: .system)
