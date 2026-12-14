@@ -933,7 +933,10 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
                 self.applyFoldedStateIfNeeded()
             }
         }
-        if !isFoldedLayoutActive {
+        // Run 14.12.: Flat-Frame-Sync nur, wenn die Container wirklich in
+        // der Call-View leben (isFoldedTileSpace) - im Falz gehoert die
+        // Frame-Verwaltung dem Arrangement-Controller.
+        if !isFoldedTileSpace {
             // Run 04.12. (Log etjqaabe7n): Flat-Modus - Rotation im flachen
             // Call. Die Constraint-Pins aus pinFlatCallContainers() sind
             // die verbindliche Verankerung; der manuelle Frame-Sync dient
@@ -975,10 +978,27 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
 
     // MARK: - Geknicktes Call-Erlebnis (eigene Falz-Verwaltung)
 
+    /// Run 14.12. (Feedback Build 202612132023, Log evs2aabfmy): Falt-
+    /// Erkennung ueber die HIERARCHIE statt nur ueber das Flag. Der harte
+    /// Log-Beweis: `fold-frames pose=book` zeigte korrekte Geometrie
+    /// (tiles=455.5 pt breit, Chat rechts), ABER die Kacheln lagen ueber
+    /// die volle View-Breite verteilt - es gab Layout-Paes, in denen
+    /// tilesContentView bereits im Falz-Controller lag (composite),
+    /// isFoldedLayoutActive aber noch false war (Posen-Streak: eine neue
+    /// Pose wird erst nach 2x Erkennung angewendet, s. applyFoldedState-
+    /// IfNeeded). In diesen Fenstern lieferte tileLayoutBounds view.bounds
+    /// (volle Breite) und layoutRaster verteilte die Kacheln ueber die
+    /// Chat-Zone. Quelle ist jetzt EINE zentrale Eigenschaft: solange
+    /// tilesContentView nicht mehr direkt in der Call-View haengt, ist
+    /// der Kachel-Raum zwingend tilesContentView.bounds (Composite-Flaeche).
+    private var isFoldedTileSpace: Bool {
+        isFoldedLayoutActive || tilesContentView.superview !== view
+    }
+
     /// Im geknickten Zustand leben die Kacheln im oberen Arrangement-Slot -
     /// die Layout-Mathematik rechnet mit dessen Bounds (nicht view.bounds).
     private var tileLayoutBounds: CGRect {
-        isFoldedLayoutActive ? tilesContentView.bounds : view.bounds
+        isFoldedTileSpace ? tilesContentView.bounds : view.bounds
     }
     /// Run 27.10.: Im gefalteten Zustand aus der FENSTERLAGE des Containers
     /// abgeleitete Insets statt der (ggf. veralteten/vollflaechigen)
@@ -987,13 +1007,13 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
     /// melden. EffektiverInset = Fenster-Inset, das UEBER dem Container
     /// (bzw. unter ihm) tatsaechlich liegt.
     private var tileLayoutSafeTop: CGFloat {
-        if !isFoldedLayoutActive { return view.safeAreaInsets.top }
+        if !isFoldedTileSpace { return view.safeAreaInsets.top }
         guard let window = view.window else { return 0 }
         let frameInWindow = tilesContentView.convert(tilesContentView.bounds, to: window)
         return max(0, window.safeAreaInsets.top - frameInWindow.minY)
     }
     private var tileLayoutSafeBottom: CGFloat {
-        if !isFoldedLayoutActive { return view.safeAreaInsets.bottom }
+        if !isFoldedTileSpace { return view.safeAreaInsets.bottom }
         guard let window = view.window else { return 0 }
         let frameInWindow = tilesContentView.convert(tilesContentView.bounds, to: window)
         return max(0, window.safeAreaInsets.bottom - (window.bounds.height - frameInWindow.maxY))
@@ -1455,7 +1475,12 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         // Falz unsichtbar, egal wie korrekt die Container-Frames waren.
         // Im Falz gehoeren sie in tilesContentView (liegt IM Falz-Controller);
         // die Mini-Kacheln bleiben bewusst in chromeContentView (Run 23.11).
-        if isFoldedLayoutActive {
+        // Run 14.12.: Guard ueber die Hierarchie (isFoldedTileSpace), nicht
+        // nur ueber das Flag - im Flag-Lag-Fenster (Posen-Streak) haengen
+        // die Kachel-Container sonst WEITER in der Call-View, unter dem
+        // (opaquen) Composite, und die Raster-Frames liefen in den
+        // falschen Raum (Log evs2aabfmy: Kacheln ueber die Chat-Zone).
+        if isFoldedTileSpace {
             for tile in tiles.values
             where tile.container.superview !== tilesContentView
                 && tile.container.superview !== chromeContentView {
@@ -1484,7 +1509,11 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             // chrome nur die Control-Haelfte - die Kachel gehoert in
             // tilesContentView (Rueckweg aus dem Flat-Chrome, sonst liefe
             // der Share nur im 35%-Control-Streifen).
-            if !isFoldedLayoutActive {
+            // Run 14.12.: Host je Raum ueber die zentrale Hierarchie-
+            // Erkennung (isFoldedTileSpace) statt Flag - sonst hing der
+            // Share im Flag-Lag-Fenster im Flat-Chrome mit vollen
+            // view.bounds-Frames.
+            if !isFoldedTileSpace {
                 if screenTile.container.superview !== chromeContentView {
                     chromeContentView.insertSubview(screenTile.container, at: 0)
                 }
@@ -1631,10 +1660,15 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         //   Fokus sichtbar; die große Kachel neben dem Share war das
         //   Duplikat desselben Teilnehmers.
         let landscapeLayout = tileLayoutBounds.width > tileLayoutBounds.height
-        let miniHost: UIView = isFoldedLayoutActive ? tilesContentView : chromeContentView
-        let miniBounds = isFoldedLayoutActive ? tileLayoutBounds : view.bounds
-        let miniSafeTop = isFoldedLayoutActive ? tileLayoutSafeTop : view.safeAreaInsets.top
-        let miniSafeBottom = isFoldedLayoutActive ? tileLayoutSafeBottom : view.safeAreaInsets.bottom
+        // Run 14.12.: Mini-Host/Bounds/Safe-Areas ueber die zentrale
+        // Hierarchie-Erkennung (isFoldedTileSpace) - im Flag-Lag-Fenster
+        // liefen die Mini-Frames sonst in view.bounds-Space, waehrend der
+        // Host bereits in der Composite-Haelfte lag.
+        let foldedMiniSpace = isFoldedTileSpace
+        let miniHost: UIView = foldedMiniSpace ? tilesContentView : chromeContentView
+        let miniBounds = foldedMiniSpace ? tileLayoutBounds : view.bounds
+        let miniSafeTop = foldedMiniSpace ? tileLayoutSafeTop : view.safeAreaInsets.top
+        let miniSafeBottom = foldedMiniSpace ? tileLayoutSafeBottom : view.safeAreaInsets.bottom
         let miniSize = miniTileSize(bounds: miniBounds.size)
         if let sharerTile = tiles[sharerKey] {
             if !landscapeLayout {
@@ -1687,7 +1721,7 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
                                              bounds: miniBounds,
                                              safeTop: miniSafeTop,
                                              safeBottom: miniSafeBottom,
-                                             bottomReserve: isFoldedLayoutActive ? 0 : 120).origin
+                                             bottomReserve: foldedMiniSpace ? 0 : 120).origin
                     }
                     sharerTile.container.frame = CGRect(origin: origin, size: size)
                 }
@@ -1703,7 +1737,7 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         // bookFolded => Video-Seite via onSelfViewToTiles) - der Mini-Pfad
         // haengte sie bisher im bookFolded WIDERSPRUECHLICH nach
         // chromeContentView um (Kachel "wanderte" in den Control-Streifen).
-        let localShown = shouldShowLocalView && !isFoldedLayoutActive
+        let localShown = shouldShowLocalView && !isFoldedTileSpace
         let miniActive = tileLayoutBounds.width > tileLayoutBounds.height
         let signature = "sharerKey=\(sharerKey) mini=\(miniActive ? "on" : "off (hochkant)") " +
             "sharerFrame=\(tiles[sharerKey]?.container.frame ?? .zero) " +
@@ -1715,8 +1749,10 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
         }
         // Eigenansicht als zweite Mini-Kachel (nur flach; im gefalteten
         // Hochformat lebt sie in der Control-Hälfte, im Buch-Modus auf der
-        // Video-Seite).
-        if shouldShowLocalView && !isFoldedLayoutActive {
+        // Video-Seite). Run 14.12.: Raum-Entscheidung ueber isFoldedTile-
+        // Space - im Flag-Lag-Fenster duerfte sie NICHT mit view.bounds-
+        // Frames in den (Chat-)Chrome-Raum geliefert werden.
+        if shouldShowLocalView && !isFoldedTileSpace {
             localContainer.isHidden = false
             // Run 23.11.: Auch die Eigenansicht während des Screenshares in
             // chromeContentView hängen (nach der Sharer-Kachel => liegt
@@ -2274,10 +2310,11 @@ final class LinkCallViewController: UIViewController, CallSessionCallbacks {
             layoutLocalFloating()
         }
         // Run 14.12.: Diagnose-Log nur bei Änderung (Churn-Schutz) - zeigt
-        // den Layout-Raum und das Scroll-Verhalten (Falz-Beweis: bounds
-        // muss der Composite-Video-Flaeche entsprechen, nicht der vollen
-        // View-Breite).
-        CallDebugLog.log("CallVC", "raster-layout cols=\(columns) rows=\(rows) tiles=\(totalTiles) "
+        // den Layout-Raum und das Scroll-Verhalten. Falz-Beweis: space
+        // "tiles(composite)" + bounds<=455.5 pt im bookFolded (Kacheln
+        // innerhalb der linken Haelfte, Chat rechts frei).
+        CallDebugLog.log("CallVC", "raster-layout space=\(isFoldedTileSpace ? "tiles(composite)" : "view") "
+            + "cols=\(columns) rows=\(rows) tiles=\(totalTiles) "
             + "bounds=\(width)x\(height) safeTop=\(safeTop) safeBottom=\(safeBottom) "
             + "tile=\(tileWidth)x\(tileHeight) scroll=\(scrollEnabled)")
     }
